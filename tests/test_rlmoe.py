@@ -70,6 +70,7 @@ class FakeBackend:
         self.depths = {}
         self.fingerprint = {"fake": True}
         self.stats = {}
+        self.core = rl.CORE
 
     def release(self):
         pass
@@ -492,8 +493,11 @@ class SplitTests(unittest.TestCase):
             prefill=False,
             timesteps=1,
             device="cpu",
+            worker_cores=(rl.CORE,),
+            compile_jobs=1,
         )
         model = mock.Mock()
+        model.num_timesteps, model._n_updates = 1, 0
         model.save.side_effect = lambda path: Path(path).write_bytes(
             b"test model, not a DQN"
         )

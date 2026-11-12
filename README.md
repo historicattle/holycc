@@ -64,13 +64,35 @@ STOP reward = 0
 Size/energy weights default to zero: the default objective is runtime. Energy
 is kernel user+system **CPU seconds, not joules**. No energy-hardware access is
 needed. The DQN runs on CUDA with fused Adam and TF32-enabled matrix products;
-CPU inference avoids tiny GPU transfers. Native benchmark executions remain
-serial on CPU 4. Generated build files are discarded between training episodes;
-there is no persistent build, timing, correctness or transition cache.
+CPU inference avoids tiny GPU transfers. Training now uses **two independent
+workers on physical P-cores 4 and 6**, with their SMT siblings 5 and 7 left idle.
+Each worker times one executable at a time, but the workers run concurrently.
+Normalization uses four compiler jobs, and each training worker can compile
+two recipes concurrently. The learner, worker coordination and compiler
+processes stay off both benchmark cores and their SMT siblings.
+
+DQN still receives 20,000 total online transitions, not 20,000 per worker.
+Gradient steps scale with transitions (`gradient_steps=-1`), preserving one
+learning update per transition after learning starts; the target-network and
+exploration schedules also count total transitions. Odd first-action grids
+repeat one real replay entry to fill the last two-environment row; this is
+recorded as `replay_padding`, never fabricated as a measurement.
+
+Parallel training measurements can compete for shared cache, memory bandwidth
+and turbo power. **Final evaluation remains serial on CPU 4**, after the
+training workers have exited. There is no claim that parallel labels are as
+quiet as serial labels or that throughput doubles on every kernel. Generated
+build files are discarded between episodes; there is no persistent build,
+timing, correctness or transition cache.
 
 `train` saves `model.zip`, `manifest.json` and first-action `labels.json` under
 `results/`. Existing checkpoints are not silently overwritten. Without caches,
 fresh online training on the full-size corpus can take many hours or days.
+Per-action and per-worker online-episode progress goes to stderr;
+`labels-worker-0.json` and `labels-worker-1.json` retain completed first-action
+cases before the combined `labels.json` is ready. The manifest records worker
+cores/PIDs, compiler configuration and actual transition/update counts.
+Summed compiler/benchmark work times can exceed elapsed wall time with workers.
 
 ## Evaluation and output
 
@@ -108,7 +130,8 @@ r.evaluate(r.evaluation_args(
 ```
 
 `training_args` also accepts `size_weight`, `energy_weight`, `energy_target`,
-`timesteps`, `runs`, and `device`. `evaluation_args` accepts `split` (`heldout`,
+`timesteps`, `runs`, `device`, `worker_cores`, and `compile_jobs`. Set
+`worker_cores=(4,)` for a serial training comparison. `evaluation_args` accepts `split` (`heldout`,
 `train`, `all`), `programs`, `search_budget`, `tune_repeats`, `min_gain`, and
 `resume`. A budget of zero means greedy DQN only. Other budgets include the
 policy composition, STOP, LLVM O3, then Q-ranked candidates; tuning timings
@@ -134,11 +157,13 @@ PYTHONPATH=src HOLYCC_INTEGRATION=1 uv run python -m unittest discover -s tests 
 ruff check src/rlmoe.py tests
 ```
 
-All **83 tests passed**, including the native LLVM and CUDA tests. The original
+All **93 tests passed**, including native LLVM, two-worker training and CUDA tests. The original
 65-test suite is restored and adapted to the single-file layout,
 four-command CLI and no-cache semantics. Added tests cover nonterminal DQN
 updates, real CPU/CUDA training, ordered policy rollout, autotuning, split
-isolation, resume ordering, failed ablations and compact stdout tables.
+isolation, resume ordering, failed ablations and compact stdout tables. Parallel
+regressions cover disjoint case sharding, actual compiler overlap, replay
+packing, equal learning budgets, CPU affinity restoration and worker cleanup.
 Native tests check every recipe's 2mm/MINI arrays against O0. Golden IR hashes
 from the pre-simplification backend verify O0–O3, every recipe and an ordered
 composition on this machine's LLVM 23.1.5. These are regression checks, not proof

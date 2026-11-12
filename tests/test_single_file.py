@@ -75,12 +75,18 @@ class RestoredFeatures(unittest.TestCase):
         backend = FakeBackend(self.root)
         all_programs = programs(self.root, ("2mm", "atax", *rl.HOLDOUT))
         model = mock.Mock()
+        model.num_timesteps, model._n_updates = 1, 0
         model.save.side_effect = lambda path: Path(path).write_bytes(
             b"fake DQN checkpoint"
         )
         dqn = mock.Mock(return_value=model)
         args = rl.training_args(
-            self.root / "v2", max_steps=3, timesteps=1, device="cpu"
+            self.root / "v2",
+            max_steps=3,
+            timesteps=1,
+            device="cpu",
+            worker_cores=(rl.CORE,),
+            compile_jobs=1,
         )
         with (
             mock.patch.object(rl, "Backend", return_value=backend),
@@ -326,6 +332,8 @@ class AllRecipes(unittest.TestCase):
                 prefill=False,
                 timesteps=132,
                 device="cuda",
+                worker_cores=(rl.CORE,),
+                compile_jobs=1,
             )
             with (
                 mock.patch.object(rl, "Backend", return_value=backend),
@@ -367,6 +375,15 @@ class AllRecipes(unittest.TestCase):
             )
             self.assertEqual(settings.max_steps, 3)
             self.assertEqual(manifest["schema"], rl.SCHEMA)
+            self.assertEqual(manifest["training_cores"], list(rl.TRAIN_CORES))
+            self.assertEqual(len({w["pid"] for w in manifest["training_workers"]}), 2)
+            self.assertEqual(model._n_updates, args.timesteps)
+            self.assertTrue(
+                all(
+                    not Path(f"/proc/{w['pid']}").exists()
+                    for w in manifest["training_workers"]
+                )
+            )
             env = rl.RLMOEEnv(backend, programs, settings, mean, std)
             sequence = rl.policy_rollout(model, env, "2mm", "MINI")
             self.assertLessEqual(len(sequence), 3)

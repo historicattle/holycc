@@ -23,7 +23,11 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import zlib
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from functools import partial
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from numbers import Real
@@ -47,6 +51,8 @@ FLAGS = (
     "-fno-lto",
 )
 SEED, CORE, UPDATES, BATCH_SIZE = 7, 4, 20_000, 128
+TRAIN_CORES = (4, 6)  # Separate P-cores; SMT siblings 5 and 7 stay idle.
+COMPILE_CORES = (0, 2, 8, 10, 12, 13, 14, 15)
 
 
 @dataclass(frozen=True)
@@ -447,10 +453,12 @@ def discover_programs(root=CORPUS):
 class Backend:
     """Fresh builds and measurements in a disposable workspace; no caches."""
 
-    def __init__(self, work, core=CORE, timeout=120):
+    def __init__(self, work, core=CORE, timeout=120, compile_cores=None):
         self.work = Path(work)
         self.work.mkdir(parents=True, exist_ok=True)
         self.core, self.timeout = core, timeout
+        self.compile_cores = compile_cores
+        self._stats_lock = threading.Lock()
         self._env = dict(os.environ, LC_ALL="C")
         self._counter = itertools.count()
         self._inputs = {}
@@ -543,10 +551,18 @@ class Backend:
 
     def _compile(self, args):
         start = time.monotonic()
+        if self.compile_cores:
+            args = [
+                "/usr/bin/taskset",
+                "-c",
+                ",".join(map(str, self.compile_cores)),
+                *args,
+            ]
         try:
             return self._run(args, BuildError)
         finally:
-            self.stats["compile_seconds"] += time.monotonic() - start
+            with self._stats_lock:
+                self.stats["compile_seconds"] += time.monotonic() - start
 
     def _path(self, suffix):
         return self.work / f"build-{next(self._counter)}{suffix}"
@@ -745,6 +761,8 @@ class RLMOEEnv(gym.Env):
         self.episodes, self.steps = 0, 0
         self._terminated = True
         self._order = []
+        self.worker_rank, self.worker_count = 0, 1
+        self.online_episodes = 0
 
     def initial(self, name, dataset):
         ir = self.backend.initial_ir(self.programs[name], dataset)
@@ -814,12 +832,20 @@ class RLMOEEnv(gym.Env):
             if not self._order:
                 self._order = self.np_random.permutation(len(self.cases)).tolist()
             self.name, self.dataset = self.cases[self._order.pop()]
+        if self.worker_count > 1 and not options:
+            self.online_episodes += 1
+            print(
+                f"[core {self.backend.core}] online episode {self.online_episodes}: "
+                f"{self.name}/{self.dataset}",
+                file=sys.stderr,
+                flush=True,
+            )
         self.backend.release()
         self.baseline = self.state = self.initial(self.name, self.dataset)
         self.steps, self._terminated = 0, False
         return self.observation(self.state, self.baseline, self.dataset), {}
 
-    def step(self, action):
+    def step(self, action, *, prepared=None):
         action = int(action)
         if not self.action_space.contains(action):
             raise ValueError(f"invalid action: {action}")
@@ -831,10 +857,15 @@ class RLMOEEnv(gym.Env):
         else:
             sequence = self.state.sequence + (action - 1,)
             try:
-                ir = self.backend.transform(self.state.ir, RECIPES[action - 1])
-                binary = self.backend.build(
-                    self.programs[self.name], self.dataset, ir=ir
-                )
+                if isinstance(prepared, BuildError):
+                    raise prepared
+                if prepared is None:
+                    ir = self.backend.transform(self.state.ir, RECIPES[action - 1])
+                    binary = self.backend.build(
+                        self.programs[self.name], self.dataset, ir=ir
+                    )
+                else:
+                    ir, binary = prepared
                 metrics = self.backend.measure(
                     binary, self.settings.runs, self.settings.warmups
                 )
@@ -869,17 +900,136 @@ class RLMOEEnv(gym.Env):
             info,
         )
 
+    def first_action_grid(self, out, compile_jobs=1):
+        """Compile each case's recipes concurrently; time them serially per core."""
+        results = []
+        shard = list(range(self.worker_rank, len(self.cases), self.worker_count))
+        for number, index in enumerate(shard, 1):
+            name, dataset = self.cases[index]
+            prefix = f"[core {self.backend.core}] {name}/{dataset}"
+            print(
+                f"{prefix}: case {number}/{len(shard)}, preparing recipes",
+                file=sys.stderr,
+                flush=True,
+            )
+            obs, _ = self.reset(options={"case": (name, dataset)})
+            root = self.baseline
 
-def normalization(backend, programs, datasets):
+            def prepare(action):
+                try:
+                    ir = self.backend.transform(root.ir, RECIPES[action - 1])
+                    return action, (
+                        ir,
+                        self.backend.build(self.programs[name], dataset, ir=ir),
+                    )
+                except BuildError as error:
+                    return action, error
+
+            with ThreadPoolExecutor(max_workers=compile_jobs) as pool:
+                prepared = dict(pool.map(prepare, range(1, self.n_actions)))
+            label = dict(
+                program=name,
+                dataset=dataset,
+                rewards=[],
+                actions=[],
+                core=self.backend.core,
+            )
+            transitions = []
+            for action in range(self.n_actions):
+                print(
+                    f"{prefix}: action {action + 1}/{self.n_actions}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                self.state, self.steps, self._terminated = root, 0, False
+                nxt, reward, done, truncated, info = self.step(
+                    action, prepared=prepared.get(action)
+                )
+                transitions.append((obs, nxt, action, reward, done or truncated, info))
+                label["rewards"].append(reward)
+                label["actions"].append(
+                    dict(
+                        action=action,
+                        info=info,
+                        measurements=self.state.metrics
+                        if info.get("accepted") or info.get("stop")
+                        else None,
+                    )
+                )
+            results.append((index, label, transitions))
+            json_dump(
+                out / f"labels-worker-{self.worker_rank}.json", [r[1] for r in results]
+            )
+            print(
+                f"{prefix}: complete ({number}/{len(shard)} on this core)",
+                file=sys.stderr,
+                flush=True,
+            )
+        return results
+
+    def training_state(self):
+        return dict(
+            core=self.backend.core,
+            pid=os.getpid(),
+            online_episodes=self.online_episodes,
+            stats=dict(self.backend.stats),
+            rejected_actions=[
+                dict(program=k[0], dataset=k[1], sequence=k[2], reason=v)
+                for k, v in self.failures.items()
+            ],
+        )
+
+
+def make_training_env(
+    work, core, timeout, compile_cores, programs, settings, mean, std, rank, workers
+):
+    # Python/compiler work stays off both benchmark cores and their SMT siblings.
+    os.sched_setaffinity(0, compile_cores)
+    backend = Backend(work, core, timeout, compile_cores=compile_cores)
+    env = RLMOEEnv(backend, programs, settings, mean, std)
+    env.worker_rank, env.worker_count = rank, workers
+    return env
+
+
+def add_grid_replay(replay, grid, workers):
+    """Pack real first-action transitions into SB3's vectorized replay rows."""
+    records = [
+        transition
+        for _, _, transitions in sorted(grid, key=lambda row: row[0])
+        for transition in transitions
+    ]
+    padding = (-len(records)) % workers
+    if padding:
+        records.extend(
+            [records[-1]] * padding
+        )  # Reuse a real replay entry, never invent a label.
+    for start in range(0, len(records), workers):
+        obs, nxt, actions, rewards, dones, infos = zip(
+            *records[start : start + workers]
+        )
+        replay.add(
+            np.stack(obs),
+            np.stack(nxt),
+            np.asarray(actions),
+            np.asarray(rewards),
+            np.asarray(dones),
+            list(infos),
+        )
+    return padding
+
+
+def normalization(backend, programs, datasets, compile_jobs=1):
     if set(programs) & set(HOLDOUT):
         raise ValueError("held-out kernels must not influence normalization")
-    rows = [
-        path_features(backend.initial_ir(p, d, level))
-        for p in programs.values()
-        for d in datasets
-        for level in (2, 3)
+    cases = [
+        (p, d, level) for p in programs.values() for d in datasets for level in (2, 3)
     ]
-    matrix = np.stack(rows)
+
+    def compile_features(case):
+        return path_features(backend.initial_ir(*case))
+
+    with ThreadPoolExecutor(max_workers=compile_jobs) as pool:
+        matrix = np.stack(list(pool.map(compile_features, cases)))
     mean, std = matrix.mean(axis=0), matrix.std(axis=0)
     std[std < 0.1] = 1.0
     return mean, std
@@ -934,6 +1084,9 @@ def training_args(results=None, **changes):
         timeout=120,
         device="cuda",
         learning_starts=128,
+        worker_cores=TRAIN_CORES,
+        compile_jobs=2,
+        compile_cores=COMPILE_CORES,
     )
     return argparse.Namespace(**(values | changes))
 
@@ -979,10 +1132,53 @@ def train(args=None):
         args.energy_weight,
         args.energy_target,
     )
-    with tempfile.TemporaryDirectory(prefix="holycc-train-") as work:
-        backend = Backend(Path(work), args.core, args.timeout)
-        mean, std = normalization(backend, programs, settings.datasets)
-        env = RLMOEEnv(backend, programs, settings, mean, std)
+    workers = len(args.worker_cores)
+    with (
+        tempfile.TemporaryDirectory(prefix="holycc-train-") as work,
+        ExitStack() as stack,
+    ):
+        original_affinity = os.sched_getaffinity(0)
+        os.sched_setaffinity(0, args.compile_cores)
+        stack.callback(os.sched_setaffinity, 0, original_affinity)
+        backend = Backend(
+            Path(work) / "normalization",
+            args.core,
+            args.timeout,
+            compile_cores=args.compile_cores,
+        )
+        mean, std = normalization(
+            backend,
+            programs,
+            settings.datasets,
+            compile_jobs=workers * args.compile_jobs,
+        )
+        backend.release()
+        if workers == 1:
+            backend.core = args.worker_cores[0]
+            env = RLMOEEnv(backend, programs, settings, mean, std)
+        else:
+            from stable_baselines3.common.vec_env import SubprocVecEnv
+
+            env = SubprocVecEnv(
+                [
+                    partial(
+                        make_training_env,
+                        Path(work) / f"worker-{rank}",
+                        core,
+                        args.timeout,
+                        args.compile_cores,
+                        programs,
+                        settings,
+                        mean,
+                        std,
+                        rank,
+                        workers,
+                    )
+                    for rank, core in enumerate(args.worker_cores)
+                ],
+                start_method="forkserver",
+            )
+        stack.callback(env.close)
         DQN = dqn_class()
         model = DQN(
             "MlpPolicy",
@@ -993,7 +1189,7 @@ def train(args=None):
             batch_size=128,
             gamma=1.0,
             train_freq=1,
-            gradient_steps=1,
+            gradient_steps=-1,  # One update per transition, not one per vector step.
             target_update_interval=250,
             exploration_fraction=0.7,
             exploration_initial_eps=1.0,
@@ -1006,43 +1202,25 @@ def train(args=None):
             device=args.device,
             verbose=0,
         )
-        labels = []
+        padding = 0
         if args.prefill:
-            for number, (name, dataset) in enumerate(env.cases, 1):
-                obs, _ = env.reset(options={"case": (name, dataset)})
-                root = env.baseline
-                label = dict(program=name, dataset=dataset, rewards=[], actions=[])
-                for action in range(env.n_actions):
-                    # Share this case's measured starting point, not action labels.
-                    env.state, env.steps, env._terminated = root, 0, False
-                    nxt, reward, done, truncated, info = env.step(action)
-                    model.replay_buffer.add(
-                        obs[None],
-                        nxt[None],
-                        np.array([action]),
-                        np.array([reward]),
-                        np.array([done or truncated]),
-                        [info],
-                    )
-                    label["rewards"].append(reward)
-                    label["actions"].append(
-                        dict(
-                            action=action,
-                            info=info,
-                            measurements=env.state.metrics
-                            if info.get("accepted") or info.get("stop")
-                            else None,
-                        )
-                    )
-                labels.append(label)
-                json_dump(args.out / "labels.json", labels)
-                print(
-                    f"[{number}/{len(env.cases)}] {name}/{dataset}",
-                    file=sys.stderr,
-                    flush=True,
+            if workers == 1:
+                grid = env.first_action_grid(args.out, compile_jobs=args.compile_jobs)
+            else:
+                shards = env.env_method(
+                    "first_action_grid", args.out, compile_jobs=args.compile_jobs
                 )
+                grid = [case for shard in shards for case in shard]
+                del shards
+            padding = add_grid_replay(model.replay_buffer, grid, workers)
+            json_dump(
+                args.out / "labels.json",
+                [row[1] for row in sorted(grid, key=lambda row: row[0])],
+            )
+            del grid
         print(
-            f"DQN: {args.timesteps} fresh online decisions, max_steps={settings.max_steps}, device={args.device}",
+            f"DQN: {args.timesteps} fresh online decisions, max_steps={settings.max_steps}, "
+            f"device={args.device}, benchmark cores={args.worker_cores}",
             file=sys.stderr,
             flush=True,
         )
@@ -1050,6 +1228,17 @@ def train(args=None):
         model.learn(total_timesteps=args.timesteps)
         learn_seconds = time.monotonic() - learning
         model.save(args.out / "model.zip")
+        worker_states = (
+            [env.training_state()] if workers == 1 else env.env_method("training_state")
+        )
+        stats = (
+            dict(backend.stats)
+            if workers > 1
+            else dict(compile_seconds=0.0, benchmark_seconds=0.0)
+        )
+        for worker in worker_states:
+            for metric, value in worker["stats"].items():
+                stats[metric] = stats.get(metric, 0.0) + value
         manifest = dict(
             schema=SCHEMA,
             recipes=[asdict(r) for r in RECIPES],
@@ -1061,14 +1250,30 @@ def train(args=None):
             training_programs=train_names,
             heldout_programs=heldout,
             timesteps=args.timesteps,
-            prefill_transitions=len(env.cases) * env.n_actions if args.prefill else 0,
+            prefill_transitions=len(programs)
+            * len(settings.datasets)
+            * (len(RECIPES) + 1)
+            if args.prefill
+            else 0,
+            replay_padding=padding,
+            training_workers=worker_states,
+            training_cores=list(args.worker_cores),
+            compile_cores=list(args.compile_cores),
+            compile_jobs_per_worker=args.compile_jobs,
+            gradient_steps=-1,
+            online_transitions=int(model.num_timesteps),
+            learning_updates=int(model._n_updates),
+            training_measurement_mode="parallel independent physical cores"
+            if workers > 1
+            else "serial",
             total_seconds=time.monotonic() - start,
             learn_seconds=learn_seconds,
-            backend_stats=backend.stats,
+            backend_stats=stats,
             model_sha256=_file_digest(args.out / "model.zip"),
             rejected_actions=[
-                dict(program=k[0], dataset=k[1], sequence=k[2], reason=v)
-                for k, v in env.failures.items()
+                action
+                for worker in worker_states
+                for action in worker["rejected_actions"]
             ],
         )
         json_dump(args.out / "manifest.json", manifest)
