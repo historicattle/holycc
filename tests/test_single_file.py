@@ -376,7 +376,10 @@ class AllRecipes(unittest.TestCase):
             self.assertEqual(settings.max_steps, 3)
             self.assertEqual(manifest["schema"], rl.SCHEMA)
             self.assertEqual(manifest["training_cores"], list(rl.TRAIN_CORES))
-            self.assertEqual(len({w["pid"] for w in manifest["training_workers"]}), 2)
+            self.assertEqual(
+                len({w["pid"] for w in manifest["training_workers"]}),
+                len(rl.TRAIN_CORES),
+            )
             self.assertEqual(model._n_updates, args.timesteps)
             self.assertTrue(
                 all(

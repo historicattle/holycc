@@ -51,8 +51,9 @@ FLAGS = (
     "-fno-lto",
 )
 SEED, CORE, UPDATES, BATCH_SIZE = 7, 4, 20_000, 128
-TRAIN_CORES = (4, 6)  # Separate P-cores; SMT siblings 5 and 7 stay idle.
-COMPILE_CORES = (0, 2, 8, 10, 12, 13, 14, 15)
+PROCESS_TIMEOUT = 3600  # Seconds per compiler process or benchmark execution.
+TRAIN_CORES = (2, 4, 6, 8)  # Four P-cores; SMT siblings 3, 5, 7, 9 stay idle.
+COMPILE_CORES = (0, 1, 10, 11, 12, 13, 14, 15)
 
 
 @dataclass(frozen=True)
@@ -453,7 +454,7 @@ def discover_programs(root=CORPUS):
 class Backend:
     """Fresh builds and measurements in a disposable workspace; no caches."""
 
-    def __init__(self, work, core=CORE, timeout=120, compile_cores=None):
+    def __init__(self, work, core=CORE, timeout=PROCESS_TIMEOUT, compile_cores=None):
         self.work = Path(work)
         self.work.mkdir(parents=True, exist_ok=True)
         self.core, self.timeout = core, timeout
@@ -1081,7 +1082,7 @@ def training_args(results=None, **changes):
         timesteps=UPDATES,
         prefill=True,
         core=CORE,
-        timeout=120,
+        timeout=PROCESS_TIMEOUT,
         device="cuda",
         learning_starts=128,
         worker_cores=TRAIN_CORES,
@@ -1108,7 +1109,7 @@ def evaluation_args(results=None, datasets=DATASETS[1:], **changes):
         tune_repeats=5,
         min_gain=0.02,
         core=CORE,
-        timeout=120,
+        timeout=PROCESS_TIMEOUT,
     )
     return argparse.Namespace(**(values | changes))
 

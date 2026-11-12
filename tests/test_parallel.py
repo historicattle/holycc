@@ -46,8 +46,8 @@ class ParallelTrainingTests(unittest.TestCase):
             .strip()
             for cpu in rl.TRAIN_CORES
         ]
-        self.assertEqual(len(set(physical)), 2)
-        self.assertTrue(set(rl.COMPILE_CORES).isdisjoint({4, 5, 6, 7}))
+        self.assertEqual(len(set(physical)), 4)
+        self.assertTrue(set(rl.COMPILE_CORES).isdisjoint(range(2, 10)))
 
     def test_normalization_compiles_concurrently_without_changing_features(self):
         backend = FakeBackend(self.root)
@@ -104,13 +104,37 @@ class ParallelTrainingTests(unittest.TestCase):
             self.assertEqual([t[2] for t in transitions], list(range(17)))
             self.assertEqual(len(label["rewards"]), 17)
             self.assertTrue(all(not t[4] for t in transitions[1:]))
-            self.assertEqual(label["core"], 4 if label["dataset"] == "MINI" else 6)
+            self.assertEqual(
+                label["core"],
+                rl.TRAIN_CORES[0] if label["dataset"] == "MINI" else rl.TRAIN_CORES[1],
+            )
         self.assertEqual(
             len(json.loads((self.root / "labels-worker-0.json").read_text())), 2
         )
         self.assertEqual(
             len(json.loads((self.root / "labels-worker-1.json").read_text())), 2
         )
+
+    def test_four_worker_grid_shards_are_disjoint_and_complete(self):
+        envs = [self.env(rank, 4) for rank in range(4)]
+        with contextlib.redirect_stderr(io.StringIO()), ThreadPoolExecutor(4) as pool:
+            shards = list(
+                pool.map(
+                    lambda env: env.first_action_grid(self.root, compile_jobs=2), envs
+                )
+            )
+        self.assertEqual(
+            [[row[0] for row in shard] for shard in shards], [[0], [1], [2], [3]]
+        )
+        self.assertEqual(
+            [shard[0][1]["core"] for shard in shards], list(rl.TRAIN_CORES)
+        )
+        self.assertEqual(sum(len(row[2]) for shard in shards for row in shard), 4 * 17)
+        for rank in range(4):
+            self.assertEqual(
+                len(json.loads((self.root / f"labels-worker-{rank}.json").read_text())),
+                1,
+            )
 
     def test_recipe_compilation_overlaps_but_finishes_before_action_measurements(self):
         env = self.env()
@@ -224,7 +248,7 @@ class NativeParallelTraining(unittest.TestCase):
                 rl.train(args)
             self.assertEqual(os.sched_getaffinity(0), original_affinity)
             manifest = json.loads((out / "manifest.json").read_text())
-            self.assertEqual(manifest["training_cores"], [4, 6])
+            self.assertEqual(manifest["training_cores"], [2, 4, 6, 8])
             self.assertEqual(manifest["compile_jobs_per_worker"], 2)
             self.assertEqual(manifest["prefill_transitions"], 51)
             self.assertEqual(manifest["replay_padding"], 1)
@@ -239,8 +263,8 @@ class NativeParallelTraining(unittest.TestCase):
             self.assertEqual(
                 [r["dataset"] for r in labels], ["MINI", "SMALL", "MEDIUM"]
             )
-            self.assertEqual([r["core"] for r in labels], [4, 6, 4])
-            self.assertEqual(len({w["pid"] for w in manifest["training_workers"]}), 2)
+            self.assertEqual([r["core"] for r in labels], [2, 4, 6])
+            self.assertEqual(len({w["pid"] for w in manifest["training_workers"]}), 4)
             self.assertTrue(
                 all(
                     not Path(f"/proc/{w['pid']}").exists()
@@ -248,7 +272,7 @@ class NativeParallelTraining(unittest.TestCase):
                 )
             )
             model = rl.dqn_class().load(out / "model.zip", device="cpu")
-            self.assertEqual(model.n_envs, 2)
+            self.assertEqual(model.n_envs, 4)
             self.assertEqual(model._n_updates, 4)
 
 

@@ -307,6 +307,22 @@ class ProcessTests(unittest.TestCase):
                     [str(Path(directory) / "missing-executable")], backend.BuildError
                 )
 
+    def test_default_timeout_is_one_hour_in_every_entry_point(self):
+        import inspect
+
+        self.assertEqual(backend.PROCESS_TIMEOUT, 3600)
+        self.assertEqual(backend.training_args().timeout, 3600)
+        self.assertEqual(backend.evaluation_args().timeout, 3600)
+        self.assertEqual(
+            inspect.signature(backend.Backend).parameters["timeout"].default, 3600
+        )
+        self.backend.timeout = backend.PROCESS_TIMEOUT
+        process = mock.Mock(returncode=0)
+        process.communicate.return_value = ("0.125\n", "")
+        with mock.patch.object(backend.subprocess, "Popen", return_value=process):
+            self.backend._run(["test-kernel"], backend.MeasurementError)
+        process.communicate.assert_called_once_with(timeout=3600)
+
     def test_timeout_terminates_process_and_reports_requested_error(self):
         self.backend.timeout = 0.05
         with self.assertRaisesRegex(backend.MeasurementError, "timeout after 0.05s"):

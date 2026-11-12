@@ -48,7 +48,8 @@ context. Normalization includes O2 and O3 IR from training kernels only.
 The default remains the pre-simplification **one-decision** setting, for a
 comparable baseline; `max_steps=3` enables actual sequential phase ordering.
 The DQN uses Stable-Baselines3, a 256×256 MLP, learning rate `3e-4`, replay
-capacity 50,000, batch 128, gamma 1, target update every 250 decisions,
+capacity 50,000, batch 128, gamma 1, target update interval 250 decisions
+(rounded to vector-rollout granularity),
 epsilon 1 → 0.05, and 20,000 fresh online decisions. The exhaustive first-action
 grid initializes replay. A case shares its measured O2-seeded starting state
 across that grid; transformations and action measurements are always fresh.
@@ -64,18 +65,20 @@ STOP reward = 0
 Size/energy weights default to zero: the default objective is runtime. Energy
 is kernel user+system **CPU seconds, not joules**. No energy-hardware access is
 needed. The DQN runs on CUDA with fused Adam and TF32-enabled matrix products;
-CPU inference avoids tiny GPU transfers. Training now uses **two independent
-workers on physical P-cores 4 and 6**, with their SMT siblings 5 and 7 left idle.
-Each worker times one executable at a time, but the workers run concurrently.
-Normalization uses four compiler jobs, and each training worker can compile
-two recipes concurrently. The learner, worker coordination and compiler
-processes stay off both benchmark cores and their SMT siblings.
+CPU inference avoids tiny GPU transfers. Training now uses **four independent
+workers on physical P-cores (logical CPUs 2, 4, 6 and 8)**, with their SMT
+siblings 3, 5, 7 and 9 left idle. Each worker times one executable at a time,
+but the workers run concurrently. Normalization uses eight compiler jobs,
+and each training worker can compile two recipes concurrently. Compilation
+and learner coordination use CPUs 0, 1, 10–15: the remaining two P-cores
+(including their SMT threads) and four E-cores. They stay off the benchmark
+cores and their SMT siblings.
 
 DQN still receives 20,000 total online transitions, not 20,000 per worker.
 Gradient steps scale with transitions (`gradient_steps=-1`), preserving one
 learning update per transition after learning starts; the target-network and
-exploration schedules also count total transitions. Odd first-action grids
-repeat one real replay entry to fill the last two-environment row; this is
+exploration schedules also count total transitions. Incomplete first-action replay rows
+repeat real replay entries to fill the last four-environment row; this is
 recorded as `replay_padding`, never fabricated as a measurement.
 
 Parallel training measurements can compete for shared cache, memory bandwidth
@@ -88,8 +91,10 @@ timing, correctness or transition cache.
 `train` saves `model.zip`, `manifest.json` and first-action `labels.json` under
 `results/`. Existing checkpoints are not silently overwritten. Without caches,
 fresh online training on the full-size corpus can take many hours or days.
+The per-process timeout is **3,600 seconds (one hour)** for both training and
+evaluation, including EXTRALARGE executions; it was increased from 120 seconds.
 Per-action and per-worker online-episode progress goes to stderr;
-`labels-worker-0.json` and `labels-worker-1.json` retain completed first-action
+`labels-worker-0.json` through `labels-worker-3.json` retain completed first-action
 cases before the combined `labels.json` is ready. The manifest records worker
 cores/PIDs, compiler configuration and actual transition/update counts.
 Summed compiler/benchmark work times can exceed elapsed wall time with workers.
@@ -157,7 +162,7 @@ PYTHONPATH=src HOLYCC_INTEGRATION=1 uv run python -m unittest discover -s tests 
 ruff check src/rlmoe.py tests
 ```
 
-All **93 tests passed**, including native LLVM, two-worker training and CUDA tests. The original
+All **95 tests passed**, including native LLVM, four-worker training and CUDA updates. The original
 65-test suite is restored and adapted to the single-file layout,
 four-command CLI and no-cache semantics. Added tests cover nonterminal DQN
 updates, real CPU/CUDA training, ordered policy rollout, autotuning, split
