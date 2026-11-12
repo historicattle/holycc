@@ -1,4 +1,4 @@
-"""Local PolyBench LLVM recipe selection with a one-decision DQN."""
+"""Local PolyBench LLVM recipe selection with a sequential DQN."""
 
 from __future__ import annotations
 
@@ -9,9 +9,14 @@ os.environ["MKL_NUM_THREADS"] = "1"
 os.environ["OPENBLAS_NUM_THREADS"] = "1"
 
 import argparse
-import copy
 import csv
 import math
+import hashlib
+import itertools
+import json
+import shlex
+import signal
+import time
 import random
 import re
 import statistics
@@ -19,19 +24,28 @@ import subprocess
 import sys
 import tempfile
 import zlib
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
+from numbers import Real
+from collections.abc import Sequence
 
 import numpy as np
+import gymnasium as gym
+from gymnasium import spaces
 
 ROOT = Path(__file__).resolve().parents[1]
 CORPUS = ROOT / "test/medium/polybench/polybench-c-4.2.1-beta"
 RESULTS = ROOT / "results"
 DATASETS = ("MINI", "SMALL", "MEDIUM", "LARGE", "EXTRALARGE")
 VARIANTS = ("O0", "O1", "O2", "O3", "holycc")
-FLAGS = ("--no-default-config", "-march=raptorlake", "-mtune=raptorlake",
-         "-fno-fast-math", "-ffp-contract=on", "-fno-lto")
+FLAGS = (
+    "--no-default-config",
+    "-march=raptorlake",
+    "-mtune=raptorlake",
+    "-fno-fast-math",
+    "-ffp-contract=on",
+    "-fno-lto",
+)
 SEED, CORE, UPDATES, BATCH_SIZE = 7, 4, 20_000, 128
 
 
@@ -46,43 +60,86 @@ _UNROLL = "function(loop-simplify,lcssa,loop-unroll,instcombine,simplifycfg)"
 _VECTOR = "function(loop-simplify,lcssa,loop-vectorize,instcombine,simplifycfg)"
 RECIPES = (
     Recipe("llvm-o3-pipeline", "default<O3>"),
-    Recipe("loop-interchange",
-           "function(loop-simplify,lcssa,loop(loop-interchange),instcombine,simplifycfg)",
-           ("-enable-loopinterchange",)),
-    Recipe("unroll-max4", _UNROLL,
-           ("-unroll-max-count=4", "-unroll-full-max-count=4",
-            "-unroll-allow-partial", "-unroll-runtime")),
-    Recipe("unroll-max8", _UNROLL,
-           ("-unroll-max-count=8", "-unroll-full-max-count=8",
-            "-unroll-allow-partial", "-unroll-runtime")),
-    Recipe("vector-width4-interleave1", _VECTOR,
-           ("-force-vector-width=4", "-force-vector-interleave=1")),
-    Recipe("vector-width4-interleave2", _VECTOR,
-           ("-force-vector-width=4", "-force-vector-interleave=2")),
-    Recipe("vector-width8-interleave1", _VECTOR,
-           ("-force-vector-width=8", "-force-vector-interleave=1")),
-    Recipe("vector-width8-interleave2", _VECTOR,
-           ("-force-vector-width=8", "-force-vector-interleave=2")),
-    Recipe("slp-vectorize", "function(slp-vectorizer,vector-combine,instcombine,simplifycfg)"),
-    Recipe("unroll-and-jam-2",
-           "function(loop-simplify,lcssa,loop(loop-unroll-and-jam),instcombine,simplifycfg)",
-           ("-enable-unroll-and-jam", "-unroll-and-jam-count=2")),
-    Recipe("distribute-vectorize",
-           "function(loop-simplify,lcssa,loop-distribute,loop-vectorize,instcombine,simplifycfg)",
-           ("-enable-loop-distribute",)),
-    Recipe("licm", "function(loop-simplify,lcssa,loop-mssa(licm),instcombine,simplifycfg)"),
-    Recipe("gvn-hoist-sink", "function(gvn-hoist,gvn-sink,gvn,instcombine,simplifycfg)"),
+    Recipe(
+        "loop-interchange",
+        "function(loop-simplify,lcssa,loop(loop-interchange),instcombine,simplifycfg)",
+        ("-enable-loopinterchange",),
+    ),
+    Recipe(
+        "unroll-max4",
+        _UNROLL,
+        (
+            "-unroll-max-count=4",
+            "-unroll-full-max-count=4",
+            "-unroll-allow-partial",
+            "-unroll-runtime",
+        ),
+    ),
+    Recipe(
+        "unroll-max8",
+        _UNROLL,
+        (
+            "-unroll-max-count=8",
+            "-unroll-full-max-count=8",
+            "-unroll-allow-partial",
+            "-unroll-runtime",
+        ),
+    ),
+    Recipe(
+        "vector-width4-interleave1",
+        _VECTOR,
+        ("-force-vector-width=4", "-force-vector-interleave=1"),
+    ),
+    Recipe(
+        "vector-width4-interleave2",
+        _VECTOR,
+        ("-force-vector-width=4", "-force-vector-interleave=2"),
+    ),
+    Recipe(
+        "vector-width8-interleave1",
+        _VECTOR,
+        ("-force-vector-width=8", "-force-vector-interleave=1"),
+    ),
+    Recipe(
+        "vector-width8-interleave2",
+        _VECTOR,
+        ("-force-vector-width=8", "-force-vector-interleave=2"),
+    ),
+    Recipe(
+        "slp-vectorize",
+        "function(slp-vectorizer,vector-combine,instcombine,simplifycfg)",
+    ),
+    Recipe(
+        "unroll-and-jam-2",
+        "function(loop-simplify,lcssa,loop(loop-unroll-and-jam),instcombine,simplifycfg)",
+        ("-enable-unroll-and-jam", "-unroll-and-jam-count=2"),
+    ),
+    Recipe(
+        "distribute-vectorize",
+        "function(loop-simplify,lcssa,loop-distribute,loop-vectorize,instcombine,simplifycfg)",
+        ("-enable-loop-distribute",),
+    ),
+    Recipe(
+        "licm", "function(loop-simplify,lcssa,loop-mssa(licm),instcombine,simplifycfg)"
+    ),
+    Recipe(
+        "gvn-hoist-sink", "function(gvn-hoist,gvn-sink,gvn,instcombine,simplifycfg)"
+    ),
     Recipe("newgvn-cleanup", "function(newgvn,instcombine,adce,simplifycfg)"),
     Recipe("scalar-cleanup", "function(sroa,instcombine,sccp,adce,simplifycfg)"),
-    Recipe("aggressive-combine",
-           "function(aggressive-instcombine,instcombine,jump-threading,simplifycfg)"),
+    Recipe(
+        "aggressive-combine",
+        "function(aggressive-instcombine,instcombine,jump-threading,simplifycfg)",
+    ),
 )
-OPCODES = tuple("""add addrspacecast alloca and ashr atomicrmw bitcast br call callbr
+OPCODES = tuple(
+    """add addrspacecast alloca and ashr atomicrmw bitcast br call callbr
 catchpad catchret catchswitch cmpxchg extractelement extractvalue fadd fcmp fdiv
 fence fmul fneg fpext fptosi fptoui fptrunc frem fsub getelementptr icmp indirectbr
 insertelement insertvalue inttoptr invoke landingpad load lshr mul or phi ptrtoint
 resume ret sdiv select sext shl shufflevector srem store sub switch trunc udiv
-unreachable urem va_arg xor zext freeze sitofp uitofp other""".split())
+unreachable urem va_arg xor zext freeze sitofp uitofp other""".split()
+)
 OPCODE_INDEX = {name: i for i, name in enumerate(OPCODES)}
 STRUCTURAL = """instructions functions declarations blocks edges backedges
 conditional_branches returns calls intrinsics phis allocas loads stores geps
@@ -117,8 +174,9 @@ def extract_ir_features(text: str) -> np.ndarray:
             continue
         if line == "}":
             s["block_max"] = max(s["block_max"], block_size)
-            s["backedges"] += sum(t in order and order[t] <= order.get(b, 0)
-                                  for b, t in edges)
+            s["backedges"] += sum(
+                t in order and order[t] <= order.get(b, 0) for b, t in edges
+            )
             inside = False
             continue
         label = _LABEL.match(line)
@@ -153,18 +211,45 @@ def extract_ir_features(text: str) -> np.ndarray:
         s["instructions"] += 1
         for key, condition in {
             "conditional_branches": opcode == "br" and instruction.startswith("br i1 "),
-            "returns": opcode == "ret", "phis": opcode == "phi",
-            "allocas": opcode == "alloca", "loads": opcode == "load",
-            "stores": opcode == "store", "geps": opcode == "getelementptr",
+            "returns": opcode == "ret",
+            "phis": opcode == "phi",
+            "allocas": opcode == "alloca",
+            "loads": opcode == "load",
+            "stores": opcode == "store",
+            "geps": opcode == "getelementptr",
             "floating": opcode.startswith("f") and opcode != "freeze",
-            "integer": opcode in ("add", "sub", "mul", "sdiv", "udiv", "and", "or",
-                                  "xor", "shl", "lshr", "ashr"),
+            "integer": opcode
+            in (
+                "add",
+                "sub",
+                "mul",
+                "sdiv",
+                "udiv",
+                "and",
+                "or",
+                "xor",
+                "shl",
+                "lshr",
+                "ashr",
+            ),
             "comparisons": opcode in ("icmp", "fcmp"),
-            "casts": opcode in ("bitcast", "sext", "zext", "trunc", "fpext", "fptrunc",
-                                "sitofp", "fptosi", "ptrtoint", "inttoptr"),
+            "casts": opcode
+            in (
+                "bitcast",
+                "sext",
+                "zext",
+                "trunc",
+                "fpext",
+                "fptrunc",
+                "sitofp",
+                "fptosi",
+                "ptrtoint",
+                "inttoptr",
+            ),
             "selects": opcode == "select",
             "divisions": opcode in ("sdiv", "udiv", "fdiv", "srem", "urem", "frem"),
-            "switches": opcode == "switch", "loop_metadata": "!llvm.loop" in instruction,
+            "switches": opcode == "switch",
+            "loop_metadata": "!llvm.loop" in instruction,
         }.items():
             s[key] += condition
         if opcode in ("call", "invoke", "callbr"):
@@ -178,207 +263,1167 @@ def extract_ir_features(text: str) -> np.ndarray:
         if opcode in ("load", "store", "alloca"):
             bits = re.search(r"\b(?:i(\d+)|(double)|(float))\b", instruction)
             if bits:
-                s["memory_bytes"] += int(bits[1]) / 8 if bits[1] else (8 if bits[2] else 4)
-        constants = [min(abs(int(n)), 1_000_000_000) for n in _INTEGER.findall(instruction)]
+                s["memory_bytes"] += (
+                    int(bits[1]) / 8 if bits[1] else (8 if bits[2] else 4)
+                )
+        constants = [
+            min(abs(int(n)), 1_000_000_000) for n in _INTEGER.findall(instruction)
+        ]
         s["constants"] += len(constants)
         s["constant_sum"] += sum(constants)
         s["constant_max"] = max(s["constant_max"], max(constants, default=0))
-    return np.log1p(np.concatenate((hist.ravel(), list(s.values()), bigrams))).astype(np.float32)
+    values = np.log1p(np.concatenate((hist.ravel(), list(s.values()), bigrams))).astype(
+        np.float32
+    )
+    values.flags.writeable = False
+    return values
 
 
 def corpus() -> list[Path]:
     return sorted(p for p in CORPUS.rglob("*.c") if p.stem == p.parent.name)
 
 
-def run(*args) -> str:
-    return subprocess.run(list(map(str, args)), check=True, text=True,
-                          stdout=subprocess.PIPE).stdout
-
-
-def patch_harness(source: str) -> str:
-    # Only the generated timer changes; no benchmark arithmetic is modified.
-    return re.sub(r"static\s*\ndouble rtclock\(\)\s*\n\{.*?^\}", """static double rtclock(void)
+def _patched_harness(source: str) -> str:
+    """Change instrumentation only in a disposable copy of polybench.c."""
+    replacements = {
+        r"static\s*\ndouble rtclock\(\)\s*\n\{.*?^\}": r"""static double holycc_cpu_start, holycc_cpu_end;
+static double holycc_cpu_now(void)
+{
+  struct rusage usage;
+  if (getrusage(RUSAGE_SELF, &usage) != 0) {
+    perror("getrusage"); exit(1);
+  }
+  return usage.ru_utime.tv_sec + usage.ru_utime.tv_usec * 1.0e-6
+       + usage.ru_stime.tv_sec + usage.ru_stime.tv_usec * 1.0e-6;
+}
+static double rtclock(void)
 {
   struct timespec tp;
-  clock_gettime(CLOCK_MONOTONIC_RAW, &tp);
+  if (clock_gettime(CLOCK_MONOTONIC_RAW, &tp) != 0) {
+    perror("clock_gettime"); exit(1);
+  }
   return tp.tv_sec + tp.tv_nsec * 1.0e-9;
-}""", source, flags=re.MULTILINE | re.DOTALL).replace(
-        'printf ("%0.6f\\n",', 'printf ("%0.9f\\n",')
+}""",
+        r"^void polybench_timer_start\(\)\s*\n\{.*?^\}": """void polybench_timer_start(void)
+{
+  polybench_prepare_instruments();
+  holycc_cpu_start = holycc_cpu_now();
+  polybench_t_start = rtclock();
+}""",
+        r"^void polybench_timer_stop\(\)\s*\n\{.*?^\}": """void polybench_timer_stop(void)
+{
+  polybench_t_end = rtclock();
+  holycc_cpu_end = holycc_cpu_now();
+}""",
+        r"^void polybench_timer_print\(\)\s*\n\{.*?^\}": r"""void polybench_timer_print(void)
+{
+  printf("%.9f\n", polybench_t_end - polybench_t_start);
+  fprintf(stderr, "HOLYCC_CPU_SECONDS=%.9f\n", holycc_cpu_end - holycc_cpu_start);
+}""",
+    }
+    for pattern, replacement in replacements.items():
+        # A callable replacement preserves C backslash escapes literally.
+        source, count = re.subn(
+            pattern, lambda match: replacement, source, flags=re.MULTILINE | re.DOTALL
+        )
+        if count != 1:
+            raise BuildError(f"unsupported PolyBench harness: {pattern}")
+    return source
 
 
-class Compiler:
-    """Disposable build workspace; nothing is looked up or reused across runs."""
-
-    def __init__(self, work: Path):
-        self.work = work
-        self.utilities = CORPUS / "utilities"
-        harness = work / "polybench.c"
-        harness.write_text(patch_harness((self.utilities / "polybench.c").read_text()))
-        self.harness = work / "polybench.o"
-        run("/usr/bin/clang", *FLAGS, "-O2", "-DPOLYBENCH_TIME", "-I", self.utilities,
-            "-c", harness, "-o", self.harness)
-
-    def initial_ir(self, source: Path, dataset: str, directory: Path,
-                   level: int = 2, dump: bool = False) -> Path:
-        ir = directory / f"O{level}{'-dump' if dump else ''}.ll"
-        run("/usr/bin/clang", *FLAGS, f"-O{level}", f"-D{dataset}_DATASET",
-            "-DPOLYBENCH_TIME", *(["-DPOLYBENCH_DUMP_ARRAYS"] if dump else []),
-            "-I", self.utilities, "-S", "-emit-llvm", source, "-o", ir)
-        return ir
-
-    def transform(self, ir: Path, action: int, directory: Path) -> Path:
-        recipe = RECIPES[action - 1]
-        output = directory / f"action-{action}{'-dump' if 'dump' in ir.stem else ''}.ll"
-        run("/usr/bin/opt", "-S", "-mcpu=raptorlake", f"-passes={recipe.pipeline}",
-            *recipe.flags, ir, "-o", output)
-        return output
-
-    def build(self, ir: Path, output: Path, level: int = 3) -> Path:
-        obj = output.with_suffix(".o")
-        run("/usr/bin/clang", *FLAGS, f"-O{level}", "-Xclang", "-disable-llvm-passes",
-            "-c", ir, "-o", obj)
-        run("/usr/bin/clang", *FLAGS, obj, self.harness, "-lm", "-o", output)
-        return output
-
-
-def sample(binary: Path) -> float:
-    return float(run("/usr/bin/taskset", "-c", CORE, binary).strip())
+def _parse_dump(stderr: str) -> dict[str, list[str]]:
+    blocks = re.findall(
+        r"==BEGIN\s+DUMP_ARRAYS==\s*(.*?)==END\s+DUMP_ARRAYS==", stderr, re.DOTALL
+    )
+    if (
+        len(blocks) != 1
+        or len(re.findall(r"==BEGIN\s+DUMP_ARRAYS==", stderr)) != 1
+        or len(re.findall(r"==END\s+DUMP_ARRAYS==", stderr)) != 1
+    ):
+        raise MeasurementError("expected exactly one complete array dump")
+    pattern = re.compile(r"begin\s+dump:\s*(\S+)(.*?)end\s+dump:\s*(\S+)", re.DOTALL)
+    arrays = {}
+    end = 0
+    for match in pattern.finditer(blocks[0]):
+        name, data, closing = match.groups()
+        if blocks[0][end : match.start()].strip() or name != closing or name in arrays:
+            raise MeasurementError(f"malformed array dump: {name}")
+        tokens = data.split()
+        if not tokens:
+            raise MeasurementError(f"empty array dump: {name}")
+        for token in tokens:
+            try:
+                value = float(token)
+            except ValueError as exc:
+                raise MeasurementError(
+                    f"non-numeric dump token in {name}: {token}"
+                ) from exc
+            if not math.isfinite(value):
+                raise MeasurementError(f"nonfinite dump token in {name}: {token}")
+        arrays[name] = tokens
+        end = match.end()
+    if not arrays or blocks[0][end:].strip():
+        raise MeasurementError("missing/malformed named arrays in dump")
+    return arrays
 
 
-def measure(binaries: dict, rounds: int, warmups: int, rng: random.Random) -> dict:
-    """Fresh kernel timings; serial runs with randomized variant order."""
-    samples = {key: [] for key in binaries}
-    for i in range(-warmups, rounds):
+def _compare_dump(
+    reference: dict[str, list[str]], candidate: dict[str, list[str]]
+) -> str | None:
+    if list(reference) != list(candidate):
+        return "array names/order differ"
+    for name, expected in reference.items():
+        actual = candidate[name]
+        if len(expected) != len(actual):
+            return f"{name}: token counts differ ({len(expected)} vs {len(actual)})"
+        for index, (left, right) in enumerate(zip(expected, actual)):
+            left_int = re.fullmatch(r"[+-]?\d+", left) is not None
+            right_int = re.fullmatch(r"[+-]?\d+", right) is not None
+            if left_int or right_int:
+                equal = left_int and right_int and int(left) == int(right)
+            else:
+                a, b = float(left), float(right)
+                equal = (
+                    math.isfinite(a)
+                    and math.isfinite(b)
+                    and abs(a - b) <= _ATOL + _RTOL * abs(a)
+                )
+            if not equal:
+                return f"{name}[{index}]: reference={left}, candidate={right}"
+    return None
+
+
+class BuildError(RuntimeError):
+    pass
+
+
+class MeasurementError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class Program:
+    name: str
+    source: Path
+    utilities: Path
+
+
+HOLDOUT = ("gemm", "3mm", "floyd-warshall")
+BIGRAM_BUCKETS = 128
+_NATIVE_FLAGS = FLAGS[1:]
+_RTOL, _ATOL = 1e-5, 1e-2
+SCHEMA = "holycc-sequential-dqn-v3"
+
+
+def digest(value):
+    data = (
+        value
+        if isinstance(value, bytes)
+        else json.dumps(
+            value, sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode()
+    )
+    return hashlib.sha256(data).hexdigest()
+
+
+def _file_digest(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def json_dump(path, value):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(
+        json.dumps(value, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    )
+    os.replace(temporary, path)
+
+
+def discover_programs(root=CORPUS):
+    return {p.stem: Program(p.stem, p, CORPUS / "utilities") for p in corpus()}
+
+
+class Backend:
+    """Fresh builds and measurements in a disposable workspace; no caches."""
+
+    def __init__(self, work, core=CORE, timeout=120):
+        self.work = Path(work)
+        self.work.mkdir(parents=True, exist_ok=True)
+        self.core, self.timeout = core, timeout
+        self._env = dict(os.environ, LC_ALL="C")
+        self._counter = itertools.count()
+        self._inputs = {}
+        self.stats = dict(compile_seconds=0.0, benchmark_seconds=0.0)
+        self.fingerprint = {
+            "schema": SCHEMA,
+            "source": _file_digest(Path(__file__)),
+            "native_flags": _NATIVE_FLAGS,
+            "tools": {
+                name: _file_digest(Path("/usr/bin") / name) for name in ("clang", "opt")
+            },
+            "core": core,
+            "energy_unit": "CPU seconds (user + system), not joules",
+        }
+        # One common harness object is a build input, not a persistent cache.
+        harness_c = self.work / "polybench.c"
+        self.harness = self.work / "polybench.o"
+        utilities = CORPUS / "utilities"
+        harness_c.write_text(_patched_harness((utilities / "polybench.c").read_text()))
+        self._compile(
+            [
+                "/usr/bin/clang",
+                *FLAGS,
+                "-O2",
+                "-DPOLYBENCH_TIME",
+                "-I",
+                utilities,
+                "-c",
+                harness_c,
+                "-o",
+                self.harness,
+            ]
+        )
+
+    def _run(
+        self, args: Sequence[str], error: type[RuntimeError]
+    ) -> subprocess.CompletedProcess[str]:
+        command = list(map(str, args))
+        try:
+            process = subprocess.Popen(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=self._env,
+                start_new_session=True,
+            )
+        except (FileNotFoundError, PermissionError) as exc:
+            raise error(f"cannot execute {command[0]}: {exc}") from exc
+        try:
+            out, err = process.communicate(timeout=self.timeout)
+        except subprocess.TimeoutExpired as exc:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.communicate()
+            raise error(
+                f"timeout after {self.timeout}s: {shlex.join(command)}"
+            ) from exc
+        if process.returncode:
+            raise error(
+                f"exit {process.returncode}: {shlex.join(command)}\n{err[-4000:]}"
+            )
+        return subprocess.CompletedProcess(command, process.returncode, out, err)
+
+    def _sample(self, binary: Path) -> dict:
+        result, wall = self._execute(binary)
+        times = result.stdout.split()
+        markers = re.findall(
+            r"^HOLYCC_CPU_SECONDS=(\S+)\s*$", result.stderr, re.MULTILINE
+        )
+        if len(times) != 1 or len(markers) != 1:
+            raise MeasurementError(
+                "expected one kernel time and one HOLYCC_CPU_SECONDS marker"
+            )
+        try:
+            elapsed, cpu = float(times[0]), float(markers[0])
+        except ValueError as exc:
+            raise MeasurementError("non-numeric kernel time/CPU seconds") from exc
+        if (
+            not math.isfinite(elapsed)
+            or elapsed <= 0
+            or not math.isfinite(cpu)
+            or cpu < 0
+        ):
+            raise MeasurementError(f"invalid kernel seconds: time={elapsed}, CPU={cpu}")
+        return {"time": elapsed, "energy": cpu, "wall": wall}
+
+    def _compile(self, args):
+        start = time.monotonic()
+        try:
+            return self._run(args, BuildError)
+        finally:
+            self.stats["compile_seconds"] += time.monotonic() - start
+
+    def _path(self, suffix):
+        return self.work / f"build-{next(self._counter)}{suffix}"
+
+    def release(self):
+        """Discard the previous episode's generated files, not training replay."""
+        for path in self.work.iterdir():
+            if path.name not in ("polybench.c", "polybench.o"):
+                path.unlink()
+        self._inputs.clear()
+
+    def initial_ir(self, program, dataset, level=2, dump=False):
+        path = self._path(".ll")
+        self._compile(
+            [
+                "/usr/bin/clang",
+                *FLAGS,
+                f"-O{level}",
+                f"-D{dataset}_DATASET",
+                "-DPOLYBENCH_TIME",
+                *(["-DPOLYBENCH_DUMP_ARRAYS"] if dump else []),
+                "-I",
+                program.utilities,
+                "-S",
+                "-emit-llvm",
+                program.source,
+                "-o",
+                path,
+            ]
+        )
+        self._inputs[path] = (program.name, dataset, dump, path.stat().st_size)
+        return path
+
+    def transform(self, ir, recipe):
+        path = self._path(".ll")
+        self._compile(
+            [
+                "/usr/bin/opt",
+                "-S",
+                "-mcpu=raptorlake",
+                "-verify-each",
+                f"-passes={recipe.pipeline}",
+                *recipe.flags,
+                ir,
+                "-o",
+                path,
+            ]
+        )
+        context = self._inputs[ir]
+        if path.stat().st_size > 3 * min(context[3], ir.stat().st_size):
+            raise BuildError(f"{recipe.name}: IR exceeds 3x size limit")
+        self._inputs[path] = context
+        return path
+
+    def build(self, program, dataset, ir=None, level=2, dump=False):
+        supplied = ir is not None
+        ir = ir if supplied else self.initial_ir(program, dataset, level, dump)
+        if self._inputs[ir][:3] != (program.name, dataset, dump):
+            raise BuildError("IR must have matching program, dataset and dump setting")
+        obj, binary = self._path(".o"), self._path("")
+        self._compile(
+            [
+                "/usr/bin/clang",
+                *FLAGS,
+                f"-O{3 if supplied else level}",
+                "-Xclang",
+                "-disable-llvm-passes",
+                "-c",
+                ir,
+                "-o",
+                obj,
+            ]
+        )
+        self._compile(
+            ["/usr/bin/clang", *FLAGS, obj, self.harness, "-lm", "-o", binary]
+        )
+        return binary
+
+    def _execute(self, binary):
+        start = time.monotonic()
+        try:
+            result = self._run(
+                ["/usr/bin/taskset", "-c", self.core, binary], MeasurementError
+            )
+            return result, time.monotonic() - start
+        finally:
+            self.stats["benchmark_seconds"] += time.monotonic() - start
+
+    def sample(self, binary):
+        return self._sample(binary)
+
+    def measure(self, binary, runs=5, warmups=1):
+        if type(runs) is not int or runs < 1 or type(warmups) is not int or warmups < 0:
+            raise ValueError("runs must be positive and warmups nonnegative integers")
+        for _ in range(warmups):
+            self.sample(binary)
+        samples = [self.sample(binary) for _ in range(runs)]
+        return dict(
+            time=statistics.median(s["time"] for s in samples),
+            energy=statistics.median(s["energy"] for s in samples),
+            size=binary.stat().st_size,
+            samples=samples,
+        )
+
+    def check(self, program, dataset, sequence):
+        if any(type(i) is not int or not 0 <= i < len(RECIPES) for i in sequence):
+            raise ValueError("sequence must contain zero-based RECIPES indices")
+        dumps = {}
+        for level in range(4):
+            binary = self.build(program, dataset, level=level, dump=True)
+            output, _ = self._execute(binary)
+            dumps[f"O{level}"] = _parse_dump(output.stderr)
+        ir = self.initial_ir(program, dataset, dump=True)
+        for i in sequence:
+            ir = self.transform(ir, RECIPES[i])
+        output, _ = self._execute(self.build(program, dataset, ir=ir, dump=True))
+        dumps["HolyCC"] = _parse_dump(output.stderr)
+        variants = {}
+        for name, arrays in dumps.items():
+            reason = _compare_dump(dumps["O0"], arrays)
+            variants[name] = dict(
+                passed=reason is None,
+                reason=reason,
+                arrays=list(arrays),
+                tokens=sum(map(len, arrays.values())),
+            )
+        return dict(
+            passed=all(v["passed"] for v in variants.values()),
+            variants=variants,
+            rtol=_RTOL,
+            atol=_ATOL,
+        )
+
+
+def path_features(path):
+    return extract_ir_features(path.read_text())
+
+
+def choose_split(names):
+    return sorted(set(names) - set(HOLDOUT)), sorted(set(names) & set(HOLDOUT))
+
+
+@dataclass(frozen=True)
+class Settings:
+    datasets: tuple[str, ...] = DATASETS
+    max_steps: int = 1
+    runs: int = 5
+    warmups: int = 1
+    seed: int = SEED
+    size_weight: float = 0.0
+    energy_weight: float = 0.0
+    energy_target: float = 1.0
+    action_cost: float = 0.002
+
+
+def objective(metrics, baseline, settings):
+    value = math.log(metrics["time"] / baseline["time"])
+    if settings.size_weight:
+        value += settings.size_weight * math.log(metrics["size"] / baseline["size"])
+    if settings.energy_weight:
+        if baseline["energy"] <= 0:
+            raise MeasurementError(
+                "CPU-time proxy below resolution; cannot train energy objective"
+            )
+        value += settings.energy_weight * max(
+            0.0, metrics["energy"] / baseline["energy"] - settings.energy_target
+        )
+    return value
+
+
+@dataclass
+class State:
+    ir: Path
+    binary: Path
+    metrics: dict
+    sequence: tuple[int, ...] = ()
+
+
+class RLMOEEnv(gym.Env):
+    """Measured, sequential LLVM phase ordering. STOP=0; recipes are 1-based."""
+
+    metadata = {"render_modes": []}
+
+    def __init__(self, backend, programs, settings, mean, std):
+        super().__init__()
+        self.backend, self.programs, self.settings = backend, programs, settings
+        self.mean, self.std = mean, std
+        self.cases = [(n, d) for n in sorted(programs) for d in settings.datasets]
+        self.n_actions = len(RECIPES) + 1
+        self.action_space = spaces.Discrete(self.n_actions)
+        self.observation_dim = FEATURE_DIM + len(RECIPES) + len(DATASETS) + 8
+        self.observation_space = spaces.Box(
+            -8.0, 8.0, (self.observation_dim,), np.float32
+        )
+        self.failures = {}
+        self.episodes, self.steps = 0, 0
+        self._terminated = True
+        self._order = []
+
+    def initial(self, name, dataset):
+        ir = self.backend.initial_ir(self.programs[name], dataset)
+        binary = self.backend.build(self.programs[name], dataset, ir=ir)
+        return State(
+            ir,
+            binary,
+            self.backend.measure(binary, self.settings.runs, self.settings.warmups),
+        )
+
+    def _encode(self, ir, sequence, dataset, metadata):
+        counts = np.bincount(sequence, minlength=len(RECIPES)) / self.settings.max_steps
+        vector = np.concatenate(
+            (
+                (path_features(ir) - self.mean) / self.std,
+                counts,
+                [float(dataset == d) for d in DATASETS],
+                metadata,
+            )
+        )
+        return np.clip(vector, -8, 8).astype(np.float32)
+
+    def initial_observation(self, ir, dataset):
+        return self._encode(
+            ir,
+            (),
+            dataset,
+            [
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                self.settings.size_weight,
+                self.settings.energy_weight,
+                self.settings.energy_target,
+                float(path_features(ir)[2 * len(OPCODES)]),
+            ],
+        )
+
+    def observation(self, state, baseline, dataset):
+        s, b = state.metrics, baseline.metrics
+        return self._encode(
+            state.ir,
+            state.sequence,
+            dataset,
+            [
+                len(state.sequence) / self.settings.max_steps,
+                math.log(s["time"] / b["time"]),
+                math.log(max(s["energy"], 1e-9) / max(b["energy"], 1e-9)),
+                math.log(s["size"] / b["size"]),
+                self.settings.size_weight,
+                self.settings.energy_weight,
+                self.settings.energy_target,
+                float(path_features(baseline.ir)[2 * len(OPCODES)]),
+            ],
+        )
+
+    def reset(self, *, seed=None, options=None):
+        super().reset(seed=seed)
+        if options and "case" in options:
+            self.name, self.dataset = options["case"]
+            if (self.name, self.dataset) not in self.cases:
+                raise ValueError("case is outside this environment's split")
+        else:
+            if seed is not None:
+                self._order.clear()
+            if not self._order:
+                self._order = self.np_random.permutation(len(self.cases)).tolist()
+            self.name, self.dataset = self.cases[self._order.pop()]
+        self.backend.release()
+        self.baseline = self.state = self.initial(self.name, self.dataset)
+        self.steps, self._terminated = 0, False
+        return self.observation(self.state, self.baseline, self.dataset), {}
+
+    def step(self, action):
+        action = int(action)
+        if not self.action_space.contains(action):
+            raise ValueError(f"invalid action: {action}")
+        if self._terminated:
+            raise RuntimeError("reset is required after episode termination")
+        self.steps += 1
+        if action == 0:
+            next_state, reward, terminated, info = self.state, 0.0, True, {"stop": True}
+        else:
+            sequence = self.state.sequence + (action - 1,)
+            try:
+                ir = self.backend.transform(self.state.ir, RECIPES[action - 1])
+                binary = self.backend.build(
+                    self.programs[self.name], self.dataset, ir=ir
+                )
+                metrics = self.backend.measure(
+                    binary, self.settings.runs, self.settings.warmups
+                )
+                next_state = State(ir, binary, metrics, sequence)
+                reward = float(
+                    np.clip(
+                        10
+                        * (
+                            objective(
+                                self.state.metrics, self.baseline.metrics, self.settings
+                            )
+                            - objective(metrics, self.baseline.metrics, self.settings)
+                            - self.settings.action_cost
+                        ),
+                        -10,
+                        10,
+                    )
+                )
+                terminated = self.steps >= self.settings.max_steps
+                info = {"accepted": True}
+            except (BuildError, MeasurementError) as error:
+                self.failures[(self.name, self.dataset, sequence)] = str(error)
+                next_state, reward, terminated = self.state, -10.0, True
+                info = {"accepted": False, "error": str(error)}
+        self.state, self._terminated = next_state, terminated
+        self.episodes += int(terminated)
+        return (
+            self.observation(self.state, self.baseline, self.dataset),
+            reward,
+            terminated,
+            False,
+            info,
+        )
+
+
+def normalization(backend, programs, datasets):
+    if set(programs) & set(HOLDOUT):
+        raise ValueError("held-out kernels must not influence normalization")
+    rows = [
+        path_features(backend.initial_ir(p, d, level))
+        for p in programs.values()
+        for d in datasets
+        for level in (2, 3)
+    ]
+    matrix = np.stack(rows)
+    mean, std = matrix.mean(axis=0), matrix.std(axis=0)
+    std[std < 0.1] = 1.0
+    return mean, std
+
+
+def corpus_fingerprint(programs):
+    files = {
+        p
+        for program in programs.values()
+        for p in (
+            program.source,
+            *program.source.parent.glob("*.h"),
+            *program.utilities.glob("*.[ch]"),
+        )
+    }
+    return digest({str(p.relative_to(ROOT)): _file_digest(p) for p in sorted(files)})
+
+
+def dqn_class():
+    import torch
+    from stable_baselines3 import DQN
+
+    torch.set_num_threads(1)
+    torch.set_float32_matmul_precision("high")
+    return DQN
+
+
+def q_ranking(model, observation):
+    import torch
+
+    with torch.inference_mode():
+        tensor, _ = model.policy.obs_to_tensor(observation)
+        values = model.q_net(tensor).cpu().numpy()[0]
+    return np.argsort(-values, kind="stable").tolist()
+
+
+def training_args(results=None, **changes):
+    values = dict(
+        out=Path(results) if results is not None else RESULTS,
+        corpus=CORPUS,
+        datasets=list(DATASETS),
+        max_steps=1,
+        runs=5,
+        warmups=1,
+        seed=SEED,
+        size_weight=0.0,
+        energy_weight=0.0,
+        energy_target=1.0,
+        timesteps=UPDATES,
+        prefill=True,
+        core=CORE,
+        timeout=120,
+        device="cuda",
+        learning_starts=128,
+    )
+    return argparse.Namespace(**(values | changes))
+
+
+def evaluation_args(results=None, datasets=DATASETS[1:], **changes):
+    results = Path(results) if results is not None else RESULTS
+    values = dict(
+        model=results / "model.zip",
+        out=results / "evaluation.json",
+        corpus=CORPUS,
+        datasets=list(datasets),
+        split="heldout",
+        programs=None,
+        repeats=15,
+        warmups=2,
+        seed=SEED,
+        resume=False,
+        search_budget=0,
+        tune_repeats=5,
+        min_gain=0.02,
+        core=CORE,
+        timeout=120,
+    )
+    return argparse.Namespace(**(values | changes))
+
+
+def train(args=None):
+    args = args if isinstance(args, argparse.Namespace) else training_args(args)
+    start = time.monotonic()
+    args.out.mkdir(parents=True, exist_ok=True)
+    if (args.out / "model.zip").exists():
+        raise ValueError("checkpoint already exists; choose a new output directory")
+    all_programs = discover_programs(args.corpus)
+    train_names, heldout = choose_split(list(all_programs))
+    programs = {n: all_programs[n] for n in train_names}
+    settings = Settings(
+        tuple(args.datasets),
+        args.max_steps,
+        args.runs,
+        args.warmups,
+        args.seed,
+        args.size_weight,
+        args.energy_weight,
+        args.energy_target,
+    )
+    with tempfile.TemporaryDirectory(prefix="holycc-train-") as work:
+        backend = Backend(Path(work), args.core, args.timeout)
+        mean, std = normalization(backend, programs, settings.datasets)
+        env = RLMOEEnv(backend, programs, settings, mean, std)
+        DQN = dqn_class()
+        model = DQN(
+            "MlpPolicy",
+            env,
+            learning_rate=3e-4,
+            buffer_size=50_000,
+            learning_starts=args.learning_starts,
+            batch_size=128,
+            gamma=1.0,
+            train_freq=1,
+            gradient_steps=1,
+            target_update_interval=250,
+            exploration_fraction=0.7,
+            exploration_initial_eps=1.0,
+            exploration_final_eps=0.05,
+            policy_kwargs={
+                "net_arch": [256, 256],
+                "optimizer_kwargs": {"fused": args.device == "cuda"},
+            },
+            seed=args.seed,
+            device=args.device,
+            verbose=0,
+        )
+        labels = []
+        if args.prefill:
+            for number, (name, dataset) in enumerate(env.cases, 1):
+                obs, _ = env.reset(options={"case": (name, dataset)})
+                root = env.baseline
+                label = dict(program=name, dataset=dataset, rewards=[], actions=[])
+                for action in range(env.n_actions):
+                    # Share this case's measured starting point, not action labels.
+                    env.state, env.steps, env._terminated = root, 0, False
+                    nxt, reward, done, truncated, info = env.step(action)
+                    model.replay_buffer.add(
+                        obs[None],
+                        nxt[None],
+                        np.array([action]),
+                        np.array([reward]),
+                        np.array([done or truncated]),
+                        [info],
+                    )
+                    label["rewards"].append(reward)
+                    label["actions"].append(
+                        dict(
+                            action=action,
+                            info=info,
+                            measurements=env.state.metrics
+                            if info.get("accepted") or info.get("stop")
+                            else None,
+                        )
+                    )
+                labels.append(label)
+                json_dump(args.out / "labels.json", labels)
+                print(
+                    f"[{number}/{len(env.cases)}] {name}/{dataset}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        print(
+            f"DQN: {args.timesteps} fresh online decisions, max_steps={settings.max_steps}, device={args.device}",
+            file=sys.stderr,
+            flush=True,
+        )
+        learning = time.monotonic()
+        model.learn(total_timesteps=args.timesteps)
+        learn_seconds = time.monotonic() - learning
+        model.save(args.out / "model.zip")
+        manifest = dict(
+            schema=SCHEMA,
+            recipes=[asdict(r) for r in RECIPES],
+            backend=backend.fingerprint,
+            corpus=corpus_fingerprint(all_programs),
+            settings=asdict(settings),
+            mean=mean.tolist(),
+            std=std.tolist(),
+            training_programs=train_names,
+            heldout_programs=heldout,
+            timesteps=args.timesteps,
+            prefill_transitions=len(env.cases) * env.n_actions if args.prefill else 0,
+            total_seconds=time.monotonic() - start,
+            learn_seconds=learn_seconds,
+            backend_stats=backend.stats,
+            model_sha256=_file_digest(args.out / "model.zip"),
+            rejected_actions=[
+                dict(program=k[0], dataset=k[1], sequence=k[2], reason=v)
+                for k, v in env.failures.items()
+            ],
+        )
+        json_dump(args.out / "manifest.json", manifest)
+    print(f"Saved {args.out / 'model.zip'}", file=sys.stderr)
+
+
+def load_agent(path, backend, programs):
+    model_path = path / "model.zip" if path.is_dir() else path
+    manifest = json.loads((model_path.parent / "manifest.json").read_text())
+    if manifest["schema"] != SCHEMA or manifest["recipes"] != json.loads(
+        json.dumps([asdict(r) for r in RECIPES])
+    ):
+        raise ValueError("checkpoint feature/action schema changed; retrain")
+    if manifest["backend"] != json.loads(json.dumps(backend.fingerprint)) or manifest[
+        "corpus"
+    ] != corpus_fingerprint(programs):
+        raise ValueError(
+            "checkpoint compiler, corpus or implementation changed; retrain"
+        )
+    if manifest["model_sha256"] != _file_digest(model_path):
+        raise ValueError("checkpoint model integrity mismatch")
+    settings = Settings(
+        **(manifest["settings"] | {"datasets": tuple(manifest["settings"]["datasets"])})
+    )
+    model = dqn_class().load(model_path, device="cpu")
+    return (
+        model,
+        manifest,
+        settings,
+        np.asarray(manifest["mean"]),
+        np.asarray(manifest["std"]),
+    )
+
+
+def policy_rollout(model, env, name, dataset):
+    if env.settings.max_steps == 1:
+        ir = env.backend.initial_ir(env.programs[name], dataset)
+        action = q_ranking(model, env.initial_observation(ir, dataset))[0]
+        return () if action == 0 else (action - 1,)
+    obs, _ = env.reset(options={"case": (name, dataset)})
+    sequence = []
+    for step in range(env.settings.max_steps):
+        action = q_ranking(model, obs)[0]
+        if action == 0:
+            break
+        sequence.append(action - 1)
+        if step + 1 < env.settings.max_steps:
+            obs, _, done, _, info = env.step(action)
+            if not info.get("accepted", False):
+                raise BuildError(f"DQN selected rejected action: {info.get('error')}")
+            if done:
+                break
+    return tuple(sequence)
+
+
+def sequence_binary(backend, program, dataset, sequence):
+    ir = backend.initial_ir(program, dataset)
+    for index in sequence:
+        ir = backend.transform(ir, RECIPES[index])
+    return backend.build(program, dataset, ir=ir)
+
+
+def interleaved(
+    backend, binaries, rounds, warmups, rng, *, previous=None, on_round=None
+):
+    samples = previous if previous is not None else {key: [] for key in binaries}
+    if (
+        set(samples) != set(binaries)
+        or len({len(rows) for rows in samples.values()}) != 1
+    ):
+        raise ValueError(
+            "resumed samples must contain aligned rounds for the same variants"
+        )
+    completed = len(next(iter(samples.values())))
+    if completed > rounds:
+        raise ValueError("resumed samples exceed requested measurement rounds")
+    if completed == rounds:
+        return samples
+    for _ in range(warmups):
         keys = list(binaries)
         rng.shuffle(keys)
         for key in keys:
-            seconds = sample(binaries[key])
-            if i >= 0:
-                samples[key].append(seconds)
+            backend.sample(binaries[key])
+    for _ in range(completed):
+        keys = list(binaries)
+        rng.shuffle(keys)
+    for _ in range(completed, rounds):
+        keys = list(binaries)
+        rng.shuffle(keys)
+        batch = {key: backend.sample(binaries[key]) for key in keys}
+        for key, value in batch.items():
+            samples[key].append(value)
+        if on_round is not None:
+            on_round(samples)
     return samples
 
 
-def code_size(binary: Path) -> int:
-    # LLVM's text column: code + read-only data, excluding writable data/BSS.
-    return int(run("/usr/bin/llvm-size", binary).splitlines()[1].split()[0])
+def tune(model, env, program, dataset, policy, args, rng):
+    ir = env.backend.initial_ir(program, dataset)
+    ranked = [
+        () if a == 0 else (a - 1,)
+        for a in q_ranking(model, env.initial_observation(ir, dataset))
+    ]
+    candidates = list(dict.fromkeys([policy, (), (0,), *ranked]))[: args.search_budget]
+    binaries, rejected = {}, []
+    for sequence in candidates:
+        try:
+            binaries[sequence] = sequence_binary(
+                env.backend, program, dataset, sequence
+            )
+        except BuildError as error:
+            rejected.append(dict(sequence=sequence, reason=str(error)))
+    if policy not in binaries:
+        raise BuildError("DQN-only recipe failed; refusing to hide behind a fallback")
+    samples = interleaved(env.backend, binaries, args.tune_repeats, 1, rng)
+    metrics = {
+        key: dict(
+            time=statistics.median(s["time"] for s in rows),
+            energy=statistics.median(s["energy"] for s in rows),
+            size=binaries[key].stat().st_size,
+        )
+        for key, rows in samples.items()
+    }
+    reference = metrics[()] if () in metrics else metrics[policy]
+    scores = {
+        key: objective(value, reference, env.settings) for key, value in metrics.items()
+    }
+    best = min(scores, key=scores.__getitem__)
+    if () in scores and scores[()] - scores[best] < math.log1p(args.min_gain):
+        best = ()
+    return best, dict(
+        candidate_count=len(binaries),
+        rejected=rejected,
+        samples=[dict(sequence=key, samples=rows) for key, rows in samples.items()],
+        min_gain=args.min_gain,
+    )
 
 
-def reward(seconds: float, initial: float, action: int) -> float:
-    return float(np.clip(10 * (math.log(initial / seconds) - 0.002), -10, 10)) if action else 0.0
+def evaluate(args=None, datasets=DATASETS[1:]):
+    args = (
+        args
+        if isinstance(args, argparse.Namespace)
+        else evaluation_args(args, datasets)
+    )
+    if args.out.exists() or any(
+        args.out.with_suffix(ext).exists() for ext in (".csv", ".md")
+    ):
+        raise ValueError(f"report already exists: {args.out}")
+    partial = args.out.with_suffix(".partial.json")
+    if partial.exists() and not args.resume:
+        raise ValueError(
+            f"partial report exists: {partial}; use --resume through evaluation_args(resume=True)"
+        )
+    with tempfile.TemporaryDirectory(prefix="holycc-eval-") as work:
+        backend = Backend(Path(work), args.core, args.timeout)
+        programs = discover_programs(args.corpus)
+        model, manifest, settings, mean, std = load_agent(args.model, backend, programs)
+        train_names, heldout = choose_split(list(programs))
+        allowed = {"train": train_names, "heldout": heldout, "all": sorted(programs)}[
+            args.split
+        ]
+        selected = args.programs if args.programs is not None else allowed
+        if not selected or not set(selected) <= set(allowed):
+            raise ValueError("programs must belong to the selected --split")
+        signature = digest(
+            dict(
+                model=manifest["model_sha256"],
+                backend=backend.fingerprint,
+                programs=selected,
+                datasets=args.datasets,
+                repeats=args.repeats,
+                warmups=args.warmups,
+                search_budget=args.search_budget,
+                tune_repeats=args.tune_repeats,
+                min_gain=args.min_gain,
+                seed=args.seed,
+            )
+        )
+        progress = (
+            json.loads(partial.read_text())
+            if partial.exists()
+            else dict(
+                signature=signature,
+                cases=[],
+                active=None,
+                costs=dict(
+                    selection_seconds=0.0,
+                    correctness_seconds=0.0,
+                    final_measurement_seconds=0.0,
+                ),
+            )
+        )
+        if progress["signature"] != signature:
+            raise ValueError(
+                "partial report incompatible with this exact evaluation request"
+            )
+        env = RLMOEEnv(backend, {n: programs[n] for n in selected}, settings, mean, std)
+        completed = {(c["program"], c["dataset"]) for c in progress["cases"]}
+        for name in selected:
+            program = programs[name]
+            for dataset in args.datasets:
+                if (name, dataset) in completed:
+                    continue
+                # A per-case seed makes interrupted and uninterrupted ordering identical.
+                case_seed = int(digest([args.seed, name, dataset])[:16], 16)
+                rng = random.Random(case_seed)
+                active = progress["active"]
+                if active is None:
+                    start = time.monotonic()
+                    policy = policy_rollout(model, env, name, dataset)
+                    sequence, tuning = (
+                        tune(model, env, program, dataset, policy, args, rng)
+                        if args.search_budget
+                        else (policy, None)
+                    )
+                    progress["costs"]["selection_seconds"] += time.monotonic() - start
+                    start = time.monotonic()
+                    correctness = backend.check(program, dataset, sequence)
+                    if policy != sequence:
+                        correctness["policy"] = backend.check(program, dataset, policy)
+                        correctness["passed"] = (
+                            correctness["passed"] and correctness["policy"]["passed"]
+                        )
+                    progress["costs"]["correctness_seconds"] += time.monotonic() - start
+                    names = (
+                        (*_VARIANTS, "DQN-only") if policy != sequence else _VARIANTS
+                    )
+                    active = dict(
+                        program=name,
+                        dataset=dataset,
+                        policy=list(policy),
+                        sequence=list(sequence),
+                        tuning=tuning,
+                        samples={n: [] for n in names},
+                        correctness=correctness,
+                    )
+                    progress["active"] = active
+                    json_dump(partial, progress)
+                if (active["program"], active["dataset"]) != (name, dataset):
+                    raise ValueError("partial active case is out of order")
+                policy, sequence = tuple(active["policy"]), tuple(active["sequence"])
+                binaries = {
+                    f"O{level}": backend.build(program, dataset, level=level)
+                    for level in range(4)
+                }
+                binaries["HolyCC"] = sequence_binary(
+                    backend, program, dataset, sequence
+                )
+                if policy != sequence:
+                    binaries["DQN-only"] = sequence_binary(
+                        backend, program, dataset, policy
+                    )
+                start = time.monotonic()
+                try:
+                    interleaved(
+                        backend,
+                        binaries,
+                        args.repeats,
+                        args.warmups,
+                        random.Random(case_seed),
+                        previous=active["samples"],
+                        on_round=lambda _: json_dump(partial, progress),
+                    )
+                finally:
+                    progress["costs"]["final_measurement_seconds"] += (
+                        time.monotonic() - start
+                    )
+                    json_dump(partial, progress)
+                row = dict(
+                    program=name,
+                    dataset=dataset,
+                    samples=active["samples"],
+                    correctness=active["correctness"],
+                    tuning=active["tuning"],
+                    sequence=[RECIPES[i].name for i in sequence],
+                    policy_sequence=[RECIPES[i].name for i in policy],
+                    sizes={
+                        key: binary.stat().st_size for key, binary in binaries.items()
+                    },
+                )
+                progress["cases"].append(row)
+                progress["active"] = None
+                json_dump(partial, progress)
+        report = dict(
+            cases=progress["cases"],
+            summary=summarize(progress["cases"], args.seed),
+            method=dict(
+                split=args.split,
+                datasets=args.datasets,
+                resumed=args.resume,
+                search_budget=args.search_budget,
+                repeats=args.repeats,
+                energy="kernel user+system CPU seconds, not joules",
+            ),
+            costs=progress["costs"] | backend.stats,
+            training=manifest,
+        )
+        write_report(args.out, report)
+        for dataset in args.datasets:
+            rows = [c for c in report["cases"] if c["dataset"] == dataset]
+            print(
+                table(
+                    dataset,
+                    [
+                        {
+                            v: dict(
+                                runtime=statistics.median(
+                                    s["time"]
+                                    for s in c["samples"][
+                                        "HolyCC" if v == "holycc" else v
+                                    ]
+                                ),
+                                codeSize=c["sizes"]["HolyCC" if v == "holycc" else v],
+                            )
+                            for v in VARIANTS
+                        }
+                        for c in rows
+                    ],
+                ),
+                end="\n\n",
+            )
 
 
-def observation(features: np.ndarray, dataset: str, mean: np.ndarray,
-                std: np.ndarray) -> np.ndarray:
-    return np.concatenate((np.clip((features - mean) / std, -8, 8),
-                           [float(dataset == d) for d in DATASETS])).astype(np.float32)
+def parser():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("command", choices=("corpus", "actions", "train", "eval"))
+    return cli
 
 
-def torch_setup():
-    import torch
-
-    torch.set_num_threads(1)
-    torch.manual_seed(SEED)
-    torch.set_float32_matmul_precision("high")
-    return torch
-
-
-def q_network():
-    from torch import nn
-
-    return nn.Sequential(nn.Linear(FEATURE_DIM + len(DATASETS), 256), nn.ReLU(),
-                         nn.Linear(256, 256), nn.ReLU(), nn.Linear(256, len(RECIPES) + 1))
-
-
-def dqn_step(network, target, optimizer, states, actions, rewards, next_states, dones):
-    """Undiscounted DQN Bellman update; one-decision episodes have target = reward."""
-    import torch
-    from torch.nn import functional as F
-
-    with torch.no_grad():
-        expected = rewards + (~dones) * target(next_states).amax(dim=1)
-    predicted = network(states).gather(1, actions[:, None]).squeeze(1)
-    loss = F.smooth_l1_loss(predicted, expected)
-    optimizer.zero_grad(set_to_none=True)
-    loss.backward()
-    torch.nn.utils.clip_grad_norm_(network.parameters(), 10)
-    optimizer.step()
-    return loss.detach()
-
-
-def fit_dqn(states: np.ndarray, actions: np.ndarray, rewards: np.ndarray,
-            updates: int = UPDATES, device: str = "cuda"):
-    torch = torch_setup()
-    network = q_network().to(device)
-    target = copy.deepcopy(network)
-    optimizer = torch.optim.Adam(network.parameters(), lr=3e-4, fused=device == "cuda")
-    # The replay stays on the GPU: no per-update CPU transfers or scalar syncs.
-    s = torch.as_tensor(states, device=device)
-    a = torch.as_tensor(actions, dtype=torch.long, device=device)
-    r = torch.as_tensor(rewards, dtype=torch.float32, device=device)
-    done = torch.ones(BATCH_SIZE, dtype=torch.bool, device=device)
-    for step in range(updates):
-        idx = torch.randint(len(states), (BATCH_SIZE,), device=device)
-        dqn_step(network, target, optimizer, s[idx], a[idx], r[idx], s[idx], done)
-        if (step + 1) % 250 == 0:
-            target.load_state_dict(network.state_dict())
-    return network.eval().cpu()
-
-
-def csv_writer(path: Path, columns: tuple):
-    stream = path.open("w", newline="")
-    writer = csv.writer(stream)
-    writer.writerow(columns)
-    return stream, writer
-
-
-def train(results: Path | None = None) -> None:
-    results = RESULTS if results is None else results
-    results.mkdir(parents=True, exist_ok=True)
-    rng = random.Random(SEED)
-    features, transitions = [], []
-    stream, writer = csv_writer(results / "training.csv",
-                               ("dataset", "kernel", "action", "round", "runtime_s", "reward"))
-    with stream, tempfile.TemporaryDirectory(prefix="holycc-") as work:
-        compiler = Compiler(Path(work))
-        cases = [(source, dataset) for source in corpus() for dataset in DATASETS]
-        for number, (source, dataset) in enumerate(cases, 1):
-            with tempfile.TemporaryDirectory(dir=work) as case:
-                directory = Path(case)
-                ir = compiler.initial_ir(source, dataset, directory)
-                features.append(extract_ir_features(ir.read_text()))
-                binaries = {0: compiler.build(ir, directory / "stop")}
-
-                def build_action(action):
-                    transformed = compiler.transform(ir, action, directory)
-                    return action, compiler.build(transformed, directory / f"action-{action}")
-
-                with ThreadPoolExecutor(max_workers=4) as pool:
-                    binaries.update(pool.map(build_action, range(1, len(RECIPES) + 1)))
-                samples = measure(binaries, 5, 1, rng)
-                baseline = statistics.median(samples[0])
-                for action, times in samples.items():
-                    value = reward(statistics.median(times), baseline, action)
-                    transitions.append((number - 1, action, value))
-                    writer.writerows((dataset, source.stem, action, i, t, value)
-                                     for i, t in enumerate(times))
-                stream.flush()
-                print(f"[{number}/{len(cases)}] {source.stem}/{dataset}", file=sys.stderr, flush=True)
-    matrix = np.stack(features)
-    mean, std = matrix.mean(axis=0), matrix.std(axis=0)
-    std[std < 0.1] = 1
-    observations = np.stack([observation(f, d, mean, std) for f, (_, d) in zip(matrix, cases)])
-    indices, actions, rewards = zip(*transitions)
-    print(f"DQN: {len(transitions)} measured transitions; {UPDATES} CUDA updates", file=sys.stderr)
-    network = fit_dqn(observations[list(indices)], np.asarray(actions), np.asarray(rewards))
-    torch = torch_setup()
-    torch.save({"network": network.state_dict(), "mean": mean.tolist(), "std": std.tolist()},
-               results / "model.pt")
-    print(f"Saved {results / 'model.pt'}", file=sys.stderr)
+def main(argv=None):
+    args = parser().parse_args(argv)
+    try:
+        if args.command == "corpus":
+            print(CORPUS)
+            print("\n".join(p.stem for p in corpus()))
+        elif args.command == "actions":
+            print(" 0  STOP (O2 IR, O3 codegen)")
+            for action, recipe in enumerate(RECIPES, 1):
+                print(
+                    f"{action:2}  {recipe.name}: {recipe.pipeline} {' '.join(recipe.flags)}"
+                )
+        elif args.command == "train":
+            train()
+        else:
+            evaluate()
+    except (BuildError, MeasurementError, ValueError) as error:
+        parser().exit(1, f"holycc: {error}\n")
 
 
 def table(dataset: str, cases: list[dict]) -> str:
-    lines = [dataset, "|        | runtime (s, gmean) | codeSize (B, gmean) |",
-             "|--------|-------------------:|--------------------:|"]
+    lines = [
+        dataset,
+        "|        | runtime (s, gmean) | codeSize (B, gmean) |",
+        "|--------|-------------------:|--------------------:|",
+    ]
     for variant in VARIANTS:
         runtime = statistics.geometric_mean(c[variant]["runtime"] for c in cases)
         size = statistics.geometric_mean(c[variant]["codeSize"] for c in cases)
@@ -386,59 +1431,524 @@ def table(dataset: str, cases: list[dict]) -> str:
     return "\n".join(lines)
 
 
-def evaluate(results: Path | None = None, datasets: tuple[str, ...] = DATASETS[1:]) -> None:
-    results = RESULTS if results is None else results
-    torch = torch_setup()
-    checkpoint = torch.load(results / "model.pt", map_location="cpu", weights_only=True)
-    network = q_network().eval()
-    network.load_state_dict(checkpoint["network"])
-    mean, std = np.asarray(checkpoint["mean"]), np.asarray(checkpoint["std"])
-    rng = random.Random(SEED)
-    stream, writer = csv_writer(results / "evaluation.csv",
-                               ("dataset", "kernel", "variant", "action", "round", "runtime_s", "codeSize_B"))
-    with stream, tempfile.TemporaryDirectory(prefix="holycc-") as work:
-        compiler = Compiler(Path(work))
-        for dataset in datasets:
-            cases = []
-            for source in corpus():
-                with tempfile.TemporaryDirectory(dir=work) as case:
-                    directory = Path(case)
-                    ir = compiler.initial_ir(source, dataset, directory)
-                    obs = observation(extract_ir_features(ir.read_text()), dataset, mean, std)
-                    with torch.inference_mode():
-                        action = int(network(torch.from_numpy(obs)).argmax())
-                    selected = compiler.transform(ir, action, directory) if action else ir
-                    binaries = {"holycc": compiler.build(selected, directory / "holycc")}
-                    for level in range(4):
-                        baseline = ir if level == 2 else compiler.initial_ir(source, dataset, directory, level)
-                        binaries[f"O{level}"] = compiler.build(baseline, directory / f"O{level}", level)
-                    samples = measure(binaries, 15, 2, rng)
-                    row = {}
-                    for variant in VARIANTS:
-                        size = code_size(binaries[variant])
-                        row[variant] = {"runtime": statistics.median(samples[variant]), "codeSize": size}
-                        writer.writerows((dataset, source.stem, variant, action if variant == "holycc" else "",
-                                          i, t, size) for i, t in enumerate(samples[variant]))
-                    cases.append(row)
-                    stream.flush()
-            print(table(dataset, cases), end="\n\n", flush=True)
+_VARIANTS = ("O0", "O1", "O2", "O3", "HolyCC")
+_BASELINES = ("O2", "O3")
+_DRAWS = 2000
+_CI_SCOPE = (
+    "95% paired percentile bootstrap intervals describe measurement variability "
+    "only for this fixed suite, not uncertainty across programs. Interleaved "
+    "round indexes are resampled jointly across variants and metrics within "
+    "each case; cases are resampled independently, never added or removed."
+)
 
 
-def main(argv: list[str] | None = None) -> None:
-    cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("command", choices=("corpus", "actions", "train", "eval"))
-    command = cli.parse_args(argv).command
-    if command == "corpus":
-        print(CORPUS)
-        print("\n".join(source.stem for source in corpus()))
-    elif command == "actions":
-        print(" 0  STOP (O2 IR, O3 codegen)")
-        for action, recipe in enumerate(RECIPES, 1):
-            print(f"{action:2}  {recipe.name}: {recipe.pipeline} {' '.join(recipe.flags)}")
-    elif command == "train":
-        train()
-    else:
-        evaluate()
+def _validate_cases(cases: object) -> None:
+    if not isinstance(cases, list) or not cases:
+        raise ValueError("cases must be a nonempty list")
+    seen = set()
+    for index, case in enumerate(cases):
+        label = f"case {index}"
+        if not isinstance(case, dict):
+            raise ValueError(f"{label} must be a dictionary")
+        for key in ("program", "dataset"):
+            if not isinstance(case.get(key), str) or not case[key].strip():
+                raise ValueError(f"{label}: {key} must be a nonempty string")
+        label = f"{case['program']}/{case['dataset']}"
+        identity = (case["program"], case["dataset"])
+        if identity in seen:
+            raise ValueError(f"duplicate case: {label}")
+        seen.add(identity)
+        correctness = case.get("correctness")
+        if (
+            not isinstance(correctness, dict)
+            or type(correctness.get("passed")) is not bool
+        ):
+            raise ValueError(f"{label}: correctness.passed must be a boolean")
+        for key in ("sequence", "policy_sequence"):
+            sequence = case.get(key)
+            if not isinstance(sequence, list) or any(
+                not isinstance(step, str) or not step.strip() for step in sequence
+            ):
+                raise ValueError(f"{label}: {key} must be a list of recipe names")
+        samples = case.get("samples")
+        if not isinstance(samples, dict):
+            raise ValueError(f"{label}: samples must be a dictionary")
+        missing = set(_VARIANTS) - samples.keys()
+        extra = samples.keys() - set((*_VARIANTS, "DQN-only"))
+        if missing or extra:
+            raise ValueError(
+                f"{label}: missing variants {sorted(missing)}; "
+                f"unexpected variants {sorted(extra, key=str)}"
+            )
+        rounds = None
+        for variant, rows in samples.items():
+            if not isinstance(rows, list) or not rows:
+                raise ValueError(f"{label}/{variant}: samples must be a nonempty list")
+            if rounds is not None and len(rows) != rounds:
+                raise ValueError(
+                    f"{label}: variant sample counts must match aligned rounds"
+                )
+            rounds = len(rows)
+            for round_index, sample in enumerate(rows, 1):
+                location = f"{label}/{variant}/round {round_index}"
+                if not isinstance(sample, dict):
+                    raise ValueError(f"{location}: sample must be a dictionary")
+                for field in ("time", "energy", "wall"):
+                    value = sample.get(field)
+                    if (
+                        isinstance(value, (bool, np.bool_))
+                        or not isinstance(value, Real)
+                        or not math.isfinite(value)
+                        or (value < 0 if field == "energy" else value <= 0)
+                    ):
+                        constraint = "nonnegative" if field == "energy" else "positive"
+                        raise ValueError(
+                            f"{location}: {field} must be finite and {constraint}"
+                        )
+
+
+def _median(values: np.ndarray, axis: int | None = None) -> np.ndarray:
+    # Linear quantile interpolation avoids overflow from summing two large values.
+    return np.quantile(values, 0.5, axis=axis)
+
+
+def _log_ratio(baseline: np.ndarray, target: np.ndarray) -> np.ndarray:
+    # Zero CPU times are resolution-limited, not evidence of infinite efficiency.
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return np.where(
+            (baseline > 0) & (target > 0), np.log(baseline) - np.log(target), np.nan
+        )
+
+
+def _interval(log_value: float, log_draws: np.ndarray) -> dict:
+    def ratio(value: float) -> float:
+        try:
+            result = math.exp(value)
+        except OverflowError as error:
+            raise ValueError(
+                "speedup ratio exceeds the finite floating-point range"
+            ) from error
+        if not math.isfinite(result) or result <= 0:
+            raise ValueError(
+                "speedup ratio is outside the positive floating-point range"
+            )
+        return result
+
+    if not math.isfinite(log_value):
+        return {"value": None, "low": None, "high": None}
+    result = {"value": ratio(log_value), "low": None, "high": None}
+    if np.isfinite(log_draws).all():
+        # Percentiles are taken on ratios, not on their logarithms.
+        with np.errstate(over="ignore", under="ignore"):
+            draws = np.exp(log_draws)
+        if not np.isfinite(draws).all() or (draws <= 0).any():
+            raise ValueError(
+                "bootstrap speedup ratio is outside the positive finite range"
+            )
+        low, high = np.quantile(draws, [0.025, 0.975])
+        result.update(low=float(low), high=float(high))
+    return result
+
+
+def _aggregate(cases: list[dict], logs: list[np.ndarray]) -> np.ndarray:
+    grouped: dict[str, list[np.ndarray]] = {}
+    for case, values in zip(cases, logs):
+        grouped.setdefault(case["program"], []).append(values)
+    return np.mean([np.mean(values, axis=0) for values in grouped.values()], axis=0)
+
+
+def summarize(cases: list[dict], seed: int = 7) -> dict:
+    """Return medians and baseline/HolyCC speedups with 2,000 paired draws.
+
+    Point estimates are ratios of medians. Bootstrap replicates recompute those
+    medians using one shared round-index draw per case. An undefined CPU-proxy
+    point estimate makes its full-suite aggregate undefined. If any replicate
+    is undefined, its entire CI is unavailable (no draws are silently dropped).
+
+    Optional DQN-only results cover the same suite: an unmeasured identical
+    recipe reuses HolyCC samples, while an unmeasured different recipe makes
+    the ablation aggregate unavailable. Inputs are not mutated.
+    """
+    _validate_cases(cases)
+    if type(seed) is not int or seed < 0:
+        raise ValueError("seed must be a nonnegative integer")
+    rng = np.random.default_rng(seed)
+    ablation = any("DQN-only" in case["samples"] for case in cases)
+    metrics = ["time_speedup", "energy_speedup"]
+    if ablation:
+        metrics.append("dqn_only_time_speedup")
+    aggregate_logs = {metric: {base: [] for base in _BASELINES} for metric in metrics}
+    coverage = {
+        "measured_cases": 0,
+        "identical_recipe_cases": 0,
+        "unavailable_cases": 0,
+    }
+    summaries = []
+    for case in cases:
+        samples = case["samples"]
+        count = len(samples["HolyCC"])
+        indexes = rng.integers(0, count, size=(_DRAWS, count))
+        medians = {}
+        bootstraps = {}
+        row = {
+            "program": case["program"],
+            "dataset": case["dataset"],
+            "correctness_passed": case["correctness"]["passed"],
+        }
+        for field in ("time", "energy"):
+            medians[field], bootstraps[field] = {}, {}
+            for variant in (*_VARIANTS, "DQN-only"):
+                if variant not in samples:
+                    continue
+                values = np.asarray(
+                    [sample[field] for sample in samples[variant]], dtype=float
+                )
+                medians[field][variant] = float(_median(values))
+                bootstraps[field][variant] = _median(values[indexes], axis=1)
+            row[field] = medians[field]
+        dqn_target = None
+        if ablation:
+            if "DQN-only" in samples:
+                dqn_target = "DQN-only"
+                coverage["measured_cases"] += 1
+            elif case["sequence"] == case["policy_sequence"]:
+                dqn_target = "HolyCC"
+                coverage["identical_recipe_cases"] += 1
+            else:
+                coverage["unavailable_cases"] += 1
+        for metric in metrics:
+            field = "energy" if metric == "energy_speedup" else "time"
+            target = dqn_target if metric == "dqn_only_time_speedup" else "HolyCC"
+            row[metric] = {}
+            for baseline in _BASELINES:
+                if target is None:
+                    values = np.full(_DRAWS + 1, np.nan)
+                else:
+                    point = _log_ratio(
+                        np.asarray(medians[field][baseline]),
+                        np.asarray(medians[field][target]),
+                    )
+                    draws = _log_ratio(
+                        bootstraps[field][baseline], bootstraps[field][target]
+                    )
+                    values = np.concatenate(([float(point)], draws))
+                row[metric][baseline] = _interval(float(values[0]), values[1:])
+                aggregate_logs[metric][baseline].append(values)
+        summaries.append(row)
+    aggregate = {}
+    for metric in metrics:
+        aggregate[metric] = {}
+        for baseline in _BASELINES:
+            values = _aggregate(cases, aggregate_logs[metric][baseline])
+            aggregate[metric][baseline] = _interval(float(values[0]), values[1:])
+    if ablation:
+        aggregate["dqn_only_coverage"] = coverage
+    return {
+        "cases": summaries,
+        "aggregate": aggregate,
+        "bootstrap_samples": _DRAWS,
+        "seed": seed,
+        "ci_scope": _CI_SCOPE,
+    }
+
+
+def _cell(value: object) -> str:
+    return (
+        str(value)
+        .replace("\\", "\\\\")
+        .replace("|", "\\|")
+        .replace("\r", " ")
+        .replace("\n", " ")
+    )
+
+
+def _table(headers: list[str], rows: list[list]) -> str:
+    return "\n".join(
+        [
+            "| " + " | ".join(_cell(value) for value in headers) + " |",
+            "| " + " | ".join("---" for _ in headers) + " |",
+            *("| " + " | ".join(_cell(value) for value in row) + " |" for row in rows),
+        ]
+    )
+
+
+def _speedup(interval: dict) -> str:
+    if interval["value"] is None:
+        return "N/A"
+    value = f"{interval['value']:.4f}x"
+    if interval["low"] is None or interval["high"] is None:
+        return value + " [95% CI: N/A]"
+    return value + f" [{interval['low']:.4f}, {interval['high']:.4f}]"
+
+
+def _json_block(value: object) -> str:
+    text = json.dumps(
+        value, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False
+    )
+    fence = "```"
+    while fence in text:
+        fence += "`"
+    return f"{fence}json\n{text}\n{fence}"
+
+
+def _validate_report(report: dict) -> None:
+    if not isinstance(report, dict):
+        raise ValueError("report must be a dictionary")
+    _validate_cases(report.get("cases"))
+    for key in ("summary", "method", "costs", "training"):
+        if not isinstance(report.get(key), dict):
+            raise ValueError(f"report.{key} must be a dictionary")
+    expected = [(case["program"], case["dataset"]) for case in report["cases"]]
+    rows = report["summary"].get("cases")
+    if (
+        not isinstance(rows, list)
+        or [(row.get("program"), row.get("dataset")) for row in rows] != expected
+    ):
+        raise ValueError("summary cases must match report cases in order")
+    # Validate serializability before publishing any output artifacts.
+    json.dumps(report, allow_nan=False)
+
+
+def render_report(report: dict) -> str:
+    """Render Markdown tables without printing or changing the supplied report."""
+    _validate_report(report)
+    cases, summary = report["cases"], report["summary"]
+    rows = summary["cases"]
+    passed = sum(case["correctness"]["passed"] for case in cases)
+    failed = len(cases) - passed
+    sections = [
+        "# HolyCC benchmark report",
+        f"Correctness: **{passed}/{len(cases)} passed; {failed} failed**.",
+    ]
+    if report["method"].get("incomplete_cases"):
+        sections.append(
+            "**INCOMPLETE SUITE:** "
+            + "; ".join(report["method"]["incomplete_cases"])
+            + ". Aggregates cover completed cases only; do not interpret them as full-suite results."
+        )
+    if failed:
+        sections.append(
+            "**WARNING: correctness failures are included in all performance tables and "
+            "aggregates below. These are not correctness-qualified performance results.**"
+        )
+    sections.append(
+        "`time` is kernel elapsed time in seconds. `energy` is a CPU-time proxy: "
+        "kernel user + system CPU seconds, **not joules, measured energy, or instruction "
+        "counts**. Process wall time is exported separately in the raw CSV."
+    )
+    for metric, title in (
+        ("time", "Kernel time (seconds; per-case medians)"),
+        ("energy", "CPU-time energy proxy (CPU seconds; per-case medians)"),
+    ):
+        sections.extend(
+            [
+                f"## {title}",
+                _table(
+                    ["Program", "Dataset", *_VARIANTS],
+                    [
+                        [
+                            row["program"],
+                            row["dataset"],
+                            *(f"{row[metric][variant]:.9g}" for variant in _VARIANTS),
+                        ]
+                        for row in rows
+                    ],
+                ),
+            ]
+        )
+    sections.extend(
+        [
+            "## Per-case HolyCC speedups (95% CI)",
+            "Ratios are baseline / HolyCC; values above 1 favor HolyCC. Both numerator "
+            "and denominator are medians, not medians of roundwise ratios.",
+            _table(
+                [
+                    "Program",
+                    "Dataset",
+                    "O2 time",
+                    "O3 time",
+                    "O2 CPU proxy",
+                    "O3 CPU proxy",
+                ],
+                [
+                    [
+                        row["program"],
+                        row["dataset"],
+                        *(
+                            _speedup(row[metric][base])
+                            for metric in ("time_speedup", "energy_speedup")
+                            for base in _BASELINES
+                        ),
+                    ]
+                    for row in rows
+                ],
+            ),
+            "## Aggregate speedups (equal kernel weight; 95% CI)",
+            "Geometric mean across datasets within each kernel, then geometric mean across "
+            "kernels. No sums of timings or arithmetic averages of speedups are reported.",
+            _table(
+                ["Metric", "O2 / HolyCC", "O3 / HolyCC"],
+                [
+                    [
+                        label,
+                        *(
+                            _speedup(summary["aggregate"][metric][base])
+                            for base in _BASELINES
+                        ),
+                    ]
+                    for metric, label in (
+                        ("time_speedup", "Kernel time"),
+                        ("energy_speedup", "CPU-time proxy"),
+                    )
+                ],
+            ),
+        ]
+    )
+    if "dqn_only_time_speedup" in summary["aggregate"]:
+        coverage = summary["aggregate"]["dqn_only_coverage"]
+        sections.extend(
+            [
+                "## DQN-only ablation (kernel time; 95% CI)",
+                "Ratios are baseline / DQN-only. This separates the policy recipe from "
+                "the final selected recipe. For cases without DQN-only samples, HolyCC "
+                "measurements are reused only if the two recipes are identical. Missing "
+                "measurements for a different recipe make the full-suite aggregate N/A.",
+                f"Coverage: {coverage['measured_cases']} measured cases; "
+                f"{coverage['identical_recipe_cases']} identical-recipe cases reused; "
+                f"{coverage['unavailable_cases']} unavailable cases.",
+                _table(
+                    ["Program", "Dataset", "O2 / DQN-only", "O3 / DQN-only"],
+                    [
+                        [
+                            row["program"],
+                            row["dataset"],
+                            *(
+                                _speedup(row["dqn_only_time_speedup"][base])
+                                for base in _BASELINES
+                            ),
+                        ]
+                        for row in rows
+                    ],
+                ),
+                _table(
+                    ["Scope", "O2 / DQN-only", "O3 / DQN-only"],
+                    [
+                        [
+                            "Reported-case aggregate",
+                            *(
+                                _speedup(
+                                    summary["aggregate"]["dqn_only_time_speedup"][base]
+                                )
+                                for base in _BASELINES
+                            ),
+                        ]
+                    ],
+                ),
+            ]
+        )
+    sections.extend(
+        [
+            "## Correctness and selected recipes",
+            "Recipe lists are ordered; '(none)' denotes no added transformations.",
+            _table(
+                [
+                    "Program",
+                    "Dataset",
+                    "Correctness",
+                    "Selected recipe",
+                    "Policy recipe",
+                ],
+                [
+                    [
+                        case["program"],
+                        case["dataset"],
+                        "PASS" if case["correctness"]["passed"] else "FAIL",
+                        " → ".join(case["sequence"]) or "(none)",
+                        " → ".join(case["policy_sequence"]) or "(none)",
+                    ]
+                    for case in cases
+                ],
+            ),
+        ]
+    )
+    if failed:
+        sections.extend(
+            [
+                "### Failed correctness checks",
+                _json_block(
+                    [
+                        {
+                            "program": case["program"],
+                            "dataset": case["dataset"],
+                            "correctness": case["correctness"],
+                        }
+                        for case in cases
+                        if not case["correctness"]["passed"]
+                    ]
+                ),
+            ]
+        )
+    sections.extend(
+        [
+            "## Methodology",
+            f"Bootstrap draws: {summary['bootstrap_samples']}; "
+            f"NumPy seed: {summary.get('seed', 'not recorded')}. {summary['ci_scope']}",
+            "Pairing assumes sample index identifies the same interleaved round across "
+            "all variants in a case; rows are never sorted by measurement. "
+            "Zero CPU-proxy medians make ratios N/A. If any bootstrap replicate is "
+            "undefined, the complete CI is N/A rather than dropping replicates. "
+            "An unavailable case ratio makes its full-suite aggregate N/A. "
+            "CSV rounds are numbered from 1.",
+            _json_block(report["method"]),
+            "## Costs",
+            _json_block(report["costs"]),
+            "## Training",
+            _json_block(report["training"]),
+        ]
+    )
+    return "\n\n".join(sections) + "\n"
+
+
+def write_report(out: Path, report: dict) -> None:
+    """Write JSON at ``out``, raw paired samples at .csv, and Markdown at .md."""
+    out = Path(out)
+    csv_path, markdown_path = out.with_suffix(".csv"), out.with_suffix(".md")
+    if len({out, csv_path, markdown_path}) != 3:
+        raise ValueError("JSON output path must not collide with .csv or .md sidecars")
+    markdown = render_report(report)
+    json_dump(out, report)
+    with csv_path.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(
+            [
+                "program",
+                "dataset",
+                "variant",
+                "round",
+                "time_seconds",
+                "energy_proxy_cpu_seconds",
+                "process_wall_seconds",
+            ]
+        )
+        for case in report["cases"]:
+            variants = (
+                (*_VARIANTS, "DQN-only") if "DQN-only" in case["samples"] else _VARIANTS
+            )
+            for round_index in range(len(case["samples"]["HolyCC"])):
+                for variant in variants:
+                    sample = case["samples"][variant][round_index]
+                    writer.writerow(
+                        [
+                            case["program"],
+                            case["dataset"],
+                            variant,
+                            round_index + 1,
+                            sample["time"],
+                            sample["energy"],
+                            sample["wall"],
+                        ]
+                    )
+    markdown_path.write_text(markdown, encoding="utf-8")
 
 
 if __name__ == "__main__":
