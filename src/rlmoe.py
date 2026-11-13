@@ -1,5 +1,3 @@
-"""Local PolyBench LLVM recipe selection with a sequential DQN."""
-
 from __future__ import annotations
 
 import os
@@ -10,39 +8,30 @@ os.environ["OPENBLAS_NUM_THREADS"] = "1"
 
 import argparse
 import copy
-import csv
-import math
 import hashlib
 import itertools
 import json
-import shlex
-import signal
-import time
+import math
 import random
 import re
+import shlex
+import signal
 import statistics
 import subprocess
 import sys
 import tempfile
-import threading
 import zlib
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from functools import partial
 from dataclasses import asdict, dataclass
+from functools import partial
 from pathlib import Path
-from numbers import Real
-from collections.abc import Sequence
 
-import numpy as np
 import gymnasium as gym
+import numpy as np
 from gymnasium import spaces
 
-ROOT = Path(__file__).resolve().parents[1]
-CORPUS = ROOT / "test/medium/polybench/polybench-c-4.2.1-beta"
-RESULTS = ROOT / "results"
-DATASETS = ("MINI", "SMALL", "MEDIUM", "LARGE")
-VARIANTS = ("O0", "O1", "O2", "O3", "holycc")
 FLAGS = (
     "--no-default-config",
     "-march=raptorlake",
@@ -51,9 +40,9 @@ FLAGS = (
     "-ffp-contract=on",
     "-fno-lto",
 )
-SEED, CORE, UPDATES, BATCH_SIZE = 7, 4, 20_000, 128
-PROCESS_TIMEOUT = 3600  # Seconds per compiler process or benchmark execution.
-TRAIN_CORES = (2, 4, 6, 8)  # Four P-cores; SMT siblings 3, 5, 7, 9 stay idle.
+SEED, CORE, UPDATES = 7, 4, 20_000
+PROCESS_TIMEOUT = 3600
+TRAIN_CORES = (2, 4, 6, 8)
 COMPILE_CORES = (0, 1, 10, 11, 12, 13, 14, 15)
 
 
@@ -140,29 +129,115 @@ RECIPES = (
         "function(aggressive-instcombine,instcombine,jump-threading,simplifycfg)",
     ),
 )
-OPCODES = tuple(
-    """add addrspacecast alloca and ashr atomicrmw bitcast br call callbr
-catchpad catchret catchswitch cmpxchg extractelement extractvalue fadd fcmp fdiv
-fence fmul fneg fpext fptosi fptoui fptrunc frem fsub getelementptr icmp indirectbr
-insertelement insertvalue inttoptr invoke landingpad load lshr mul or phi ptrtoint
-resume ret sdiv select sext shl shufflevector srem store sub switch trunc udiv
-unreachable urem va_arg xor zext freeze sitofp uitofp other""".split()
+OPCODES = (
+    "add",
+    "addrspacecast",
+    "alloca",
+    "and",
+    "ashr",
+    "atomicrmw",
+    "bitcast",
+    "br",
+    "call",
+    "callbr",
+    "catchpad",
+    "catchret",
+    "catchswitch",
+    "cmpxchg",
+    "extractelement",
+    "extractvalue",
+    "fadd",
+    "fcmp",
+    "fdiv",
+    "fence",
+    "fmul",
+    "fneg",
+    "fpext",
+    "fptosi",
+    "fptoui",
+    "fptrunc",
+    "frem",
+    "fsub",
+    "getelementptr",
+    "icmp",
+    "indirectbr",
+    "insertelement",
+    "insertvalue",
+    "inttoptr",
+    "invoke",
+    "landingpad",
+    "load",
+    "lshr",
+    "mul",
+    "or",
+    "phi",
+    "ptrtoint",
+    "resume",
+    "ret",
+    "sdiv",
+    "select",
+    "sext",
+    "shl",
+    "shufflevector",
+    "srem",
+    "store",
+    "sub",
+    "switch",
+    "trunc",
+    "udiv",
+    "unreachable",
+    "urem",
+    "va_arg",
+    "xor",
+    "zext",
+    "freeze",
+    "sitofp",
+    "uitofp",
+    "other",
 )
 OPCODE_INDEX = {name: i for i, name in enumerate(OPCODES)}
-STRUCTURAL = """instructions functions declarations blocks edges backedges
-conditional_branches returns calls intrinsics phis allocas loads stores geps
-floating integer comparisons casts vector_instructions vector_lanes loop_metadata
-memory_bytes constants constant_sum constant_max block_max globals external_calls
-selects divisions switches""".split()
+STRUCTURAL = [
+    "instructions",
+    "functions",
+    "declarations",
+    "blocks",
+    "edges",
+    "backedges",
+    "conditional_branches",
+    "returns",
+    "calls",
+    "intrinsics",
+    "phis",
+    "allocas",
+    "loads",
+    "stores",
+    "geps",
+    "floating",
+    "integer",
+    "comparisons",
+    "casts",
+    "vector_instructions",
+    "vector_lanes",
+    "loop_metadata",
+    "memory_bytes",
+    "constants",
+    "constant_sum",
+    "constant_max",
+    "block_max",
+    "globals",
+    "external_calls",
+    "selects",
+    "divisions",
+    "switches",
+]
 FEATURE_DIM = 2 * len(OPCODES) + len(STRUCTURAL) + 128
-OBSERVATION_DIM = FEATURE_DIM + len(RECIPES) + len(DATASETS) + 8
+OBSERVATION_DIM = FEATURE_DIM + len(RECIPES) + 4 + 8
 _LABEL = re.compile(r'^([\w.$-]+|"[^"]+"):\s*(?:;.*)?$')
 _VECTOR_TYPE = re.compile(r"<\s*(\d+)\s+x\s+")
 _INTEGER = re.compile(r"(?<![\w.%!])[-+]?\d+(?![\w.])")
 
 
 def extract_ir_features(text: str) -> np.ndarray:
-    """Opcode/vector histograms, CFG statistics and local opcode bigrams."""
     hist = np.zeros((2, len(OPCODES)))
     bigrams = np.zeros(128)
     s = dict.fromkeys(STRUCTURAL, 0.0)
@@ -289,11 +364,16 @@ def extract_ir_features(text: str) -> np.ndarray:
 
 
 def corpus() -> list[Path]:
-    return sorted(p for p in CORPUS.rglob("*.c") if p.stem == p.parent.name)
+    return sorted(
+        p
+        for p in Path(
+            "/home/naren/dev/holycc/test/medium/polybench/polybench-c-4.2.1-beta"
+        ).rglob("*.c")
+        if p.stem == p.parent.name
+    )
 
 
 def _patched_harness(source: str) -> str:
-    """Change instrumentation only in a disposable copy of polybench.c."""
     replacements = {
         r"static\s*\ndouble rtclock\(\)\s*\n\{.*?^\}": r"""static double holycc_cpu_start, holycc_cpu_end;
 static double holycc_cpu_now(void)
@@ -331,7 +411,6 @@ static double rtclock(void)
 }""",
     }
     for pattern, replacement in replacements.items():
-        # A callable replacement preserves C backslash escapes literally.
         source, count = re.subn(
             pattern, lambda match: replacement, source, flags=re.MULTILINE | re.DOTALL
         )
@@ -418,13 +497,12 @@ class Program:
 
 
 HOLDOUT = ("gemm", "3mm", "floyd-warshall")
-BIGRAM_BUCKETS = 128
 _NATIVE_FLAGS = FLAGS[1:]
 _RTOL, _ATOL = 1e-5, 1e-2
 SCHEMA = "holycc-sequential-dqn-v4"
 IR_GROWTH_LIMITS = {"default<O3>": 8, "other": 3}
 CHECKPOINT_SOURCE_COMPATIBILITY = {
-    "b0ec30a39e52aaa0f5a5c8a9ae068d3ce8a7548f68d1f966fc95e9c11e9d3a1d": "v4 evaluation corrections; features, recipes and learning unchanged",
+    "b0ec30a39e52aaa0f5a5c8a9ae068d3ce8a7548f68d1f966fc95e9c11e9d3a1d",
 }
 
 
@@ -453,13 +531,20 @@ def json_dump(path, value):
     os.replace(temporary, path)
 
 
-def discover_programs(root=CORPUS):
-    return {p.stem: Program(p.stem, p, CORPUS / "utilities") for p in corpus()}
+def discover_programs():
+    return {
+        p.stem: Program(
+            p.stem,
+            p,
+            Path(
+                "/home/naren/dev/holycc/test/medium/polybench/polybench-c-4.2.1-beta/utilities"
+            ),
+        )
+        for p in corpus()
+    }
 
 
 class Backend:
-    """Fresh builds and measurements in a disposable workspace; no caches."""
-
     def __init__(
         self, work, core=CORE, timeout=PROCESS_TIMEOUT, compile_cores=None, seed_level=2
     ):
@@ -468,11 +553,9 @@ class Backend:
         self.core, self.timeout = core, timeout
         self.seed_level = seed_level
         self.compile_cores = compile_cores
-        self._stats_lock = threading.Lock()
         self._env = dict(os.environ, LC_ALL="C")
         self._counter = itertools.count()
         self._inputs = {}
-        self.stats = dict(compile_seconds=0.0, benchmark_seconds=0.0)
         self.fingerprint = {
             "schema": SCHEMA,
             "source": _file_digest(Path(__file__)),
@@ -483,10 +566,11 @@ class Backend:
             "core": core,
             "energy_unit": "CPU seconds (user + system), not joules",
         }
-        # One common harness object is a build input, not a persistent cache.
         harness_c = self.work / "polybench.c"
         self.harness = self.work / "polybench.o"
-        utilities = CORPUS / "utilities"
+        utilities = Path(
+            "/home/naren/dev/holycc/test/medium/polybench/polybench-c-4.2.1-beta/utilities"
+        )
         harness_c.write_text(_patched_harness((utilities / "polybench.c").read_text()))
         self._compile(
             [
@@ -536,8 +620,8 @@ class Backend:
             )
         return subprocess.CompletedProcess(command, process.returncode, out, err)
 
-    def _sample(self, binary: Path) -> dict:
-        result, wall = self._execute(binary)
+    def sample(self, binary: Path) -> dict:
+        result = self._execute(binary)
         times = result.stdout.split()
         markers = re.findall(
             r"^HOLYCC_CPU_SECONDS=(\S+)\s*$", result.stderr, re.MULTILINE
@@ -557,10 +641,9 @@ class Backend:
             or cpu < 0
         ):
             raise MeasurementError(f"invalid kernel seconds: time={elapsed}, CPU={cpu}")
-        return {"time": elapsed, "energy": cpu, "wall": wall}
+        return {"time": elapsed, "energy": cpu}
 
     def _compile(self, args):
-        start = time.monotonic()
         if self.compile_cores:
             args = [
                 "/usr/bin/taskset",
@@ -568,17 +651,12 @@ class Backend:
                 ",".join(map(str, self.compile_cores)),
                 *args,
             ]
-        try:
-            return self._run(args, BuildError)
-        finally:
-            with self._stats_lock:
-                self.stats["compile_seconds"] += time.monotonic() - start
+        return self._run(args, BuildError)
 
     def _path(self, suffix):
         return self.work / f"build-{next(self._counter)}{suffix}"
 
     def release(self):
-        """Discard the previous episode's generated files, not training replay."""
         for path in self.work.iterdir():
             if path.name not in ("polybench.c", "polybench.o"):
                 path.unlink()
@@ -607,7 +685,6 @@ class Backend:
             ]
         )
         if seed and level == 0:
-            # O0 frontend scaffolding must not disable the agent's optimization passes.
             text = re.sub(
                 r"^attributes #\d+ = \{[^\n]*\}$",
                 lambda m: re.sub(r"\b(?:optnone|noinline)\b\s*", "", m[0]),
@@ -617,8 +694,6 @@ class Backend:
             path.write_text(text)
         root_bytes = path.stat().st_size
         if seed and level == 0:
-            # O3 may legitimately unroll compact O0 loops beyond a 3x input ratio.
-            # Use its size only as a growth bound; the agent still receives O0 IR.
             reference = self.initial_ir(program, dataset, level=3, dump=dump)
             root_bytes = max(root_bytes, reference.stat().st_size)
         self._inputs[path] = (program.name, dataset, dump, root_bytes)
@@ -674,17 +749,9 @@ class Backend:
         return binary
 
     def _execute(self, binary):
-        start = time.monotonic()
-        try:
-            result = self._run(
-                ["/usr/bin/taskset", "-c", self.core, binary], MeasurementError
-            )
-            return result, time.monotonic() - start
-        finally:
-            self.stats["benchmark_seconds"] += time.monotonic() - start
-
-    def sample(self, binary):
-        return self._sample(binary)
+        return self._run(
+            ["/usr/bin/taskset", "-c", self.core, binary], MeasurementError
+        )
 
     def measure(self, binary, runs=5, warmups=1):
         if type(runs) is not int or runs < 1 or type(warmups) is not int or warmups < 0:
@@ -692,12 +759,11 @@ class Backend:
         for _ in range(warmups):
             self.sample(binary)
         samples = [self.sample(binary) for _ in range(runs)]
-        return dict(
-            time=statistics.median(s["time"] for s in samples),
-            energy=statistics.median(s["energy"] for s in samples),
-            size=binary.stat().st_size,
-            samples=samples,
-        )
+        return {
+            "time": statistics.median(s["time"] for s in samples),
+            "energy": statistics.median(s["energy"] for s in samples),
+            "size": binary.stat().st_size,
+        }
 
     def check(self, program, dataset, sequence):
         if any(type(i) is not int or not 0 <= i < len(RECIPES) for i in sequence):
@@ -705,28 +771,28 @@ class Backend:
         dumps = {}
         for level in range(4):
             binary = self.build(program, dataset, level=level, dump=True)
-            output, _ = self._execute(binary)
+            output = self._execute(binary)
             dumps[f"O{level}"] = _parse_dump(output.stderr)
         ir = self.initial_ir(program, dataset, dump=True)
         for i in sequence:
             ir = self.transform(ir, RECIPES[i])
-        output, _ = self._execute(self.build(program, dataset, ir=ir, dump=True))
+        output = self._execute(self.build(program, dataset, ir=ir, dump=True))
         dumps["HolyCC"] = _parse_dump(output.stderr)
         variants = {}
         for name, arrays in dumps.items():
             reason = _compare_dump(dumps["O0"], arrays)
-            variants[name] = dict(
-                passed=reason is None,
-                reason=reason,
-                arrays=list(arrays),
-                tokens=sum(map(len, arrays.values())),
-            )
-        return dict(
-            passed=all(v["passed"] for v in variants.values()),
-            variants=variants,
-            rtol=_RTOL,
-            atol=_ATOL,
-        )
+            variants[name] = {
+                "passed": reason is None,
+                "reason": reason,
+                "arrays": list(arrays),
+                "tokens": sum(map(len, arrays.values())),
+            }
+        return {
+            "passed": all(v["passed"] for v in variants.values()),
+            "variants": variants,
+            "rtol": _RTOL,
+            "atol": _ATOL,
+        }
 
 
 def path_features(path):
@@ -739,7 +805,7 @@ def choose_split(names):
 
 @dataclass(frozen=True)
 class Settings:
-    datasets: tuple[str, ...] = DATASETS
+    datasets: tuple[str, ...] = ("MINI", "SMALL", "MEDIUM", "LARGE")
     max_steps: int = 1
     runs: int = 5
     warmups: int = 1
@@ -775,8 +841,6 @@ class State:
 
 
 class RLMOEEnv(gym.Env):
-    """Measured, sequential LLVM phase ordering. STOP=0; recipes are 1-based."""
-
     metadata = {"render_modes": []}
 
     def __init__(self, backend, programs, settings, mean, std):
@@ -790,12 +854,10 @@ class RLMOEEnv(gym.Env):
         self.observation_space = spaces.Box(
             -8.0, 8.0, (self.observation_dim,), np.float32
         )
-        self.failures = {}
-        self.episodes, self.steps = 0, 0
+        self.steps = 0
         self._terminated = True
         self._order = []
         self.worker_rank, self.worker_count = 0, 1
-        self.online_episodes = 0
 
     def initial(self, name, dataset):
         ir = self.backend.initial_ir(self.programs[name], dataset)
@@ -812,7 +874,7 @@ class RLMOEEnv(gym.Env):
             (
                 (path_features(ir) - self.mean) / self.std,
                 counts,
-                [float(dataset == d) for d in DATASETS],
+                [float(dataset == d) for d in ("MINI", "SMALL", "MEDIUM", "LARGE")],
                 metadata,
             )
         )
@@ -865,14 +927,6 @@ class RLMOEEnv(gym.Env):
             if not self._order:
                 self._order = self.np_random.permutation(len(self.cases)).tolist()
             self.name, self.dataset = self.cases[self._order.pop()]
-        if self.worker_count > 1 and not options:
-            self.online_episodes += 1
-            print(
-                f"[core {self.backend.core}] online episode {self.online_episodes}: "
-                f"{self.name}/{self.dataset}",
-                file=sys.stderr,
-                flush=True,
-            )
         self.backend.release()
         self.baseline = self.state = self.initial(self.name, self.dataset)
         self.steps, self._terminated = 0, False
@@ -920,11 +974,9 @@ class RLMOEEnv(gym.Env):
                 terminated = self.steps >= self.settings.max_steps
                 info = {"accepted": True}
             except (BuildError, MeasurementError) as error:
-                self.failures[(self.name, self.dataset, sequence)] = str(error)
                 next_state, reward, terminated = self.state, -10.0, True
                 info = {"accepted": False, "error": str(error)}
         self.state, self._terminated = next_state, terminated
-        self.episodes += int(terminated)
         return (
             self.observation(self.state, self.baseline, self.dataset),
             reward,
@@ -933,8 +985,7 @@ class RLMOEEnv(gym.Env):
             info,
         )
 
-    def first_action_grid(self, out, compile_jobs=1):
-        """Compile each case's recipes concurrently; time them serially per core."""
+    def first_action_grid(self, compile_jobs=1):
         results = []
         shard = grid_shard(
             len(self.programs),
@@ -965,39 +1016,14 @@ class RLMOEEnv(gym.Env):
 
             with ThreadPoolExecutor(max_workers=compile_jobs) as pool:
                 prepared = dict(pool.map(prepare, range(1, self.n_actions)))
-            label = dict(
-                program=name,
-                dataset=dataset,
-                rewards=[],
-                actions=[],
-                core=self.backend.core,
-            )
             transitions = []
             for action in range(self.n_actions):
-                print(
-                    f"{prefix}: action {action + 1}/{self.n_actions}",
-                    file=sys.stderr,
-                    flush=True,
-                )
                 self.state, self.steps, self._terminated = root, 0, False
                 nxt, reward, done, truncated, info = self.step(
                     action, prepared=prepared.get(action)
                 )
                 transitions.append((obs, nxt, action, reward, done or truncated, info))
-                label["rewards"].append(reward)
-                label["actions"].append(
-                    dict(
-                        action=action,
-                        info=info,
-                        measurements=self.state.metrics
-                        if info.get("accepted") or info.get("stop")
-                        else None,
-                    )
-                )
-            results.append((index, label, transitions))
-            json_dump(
-                out / f"labels-worker-{self.worker_rank}.json", [r[1] for r in results]
-            )
+            results.append((index, transitions))
             print(
                 f"{prefix}: complete ({number}/{len(shard)} on this core)",
                 file=sys.stderr,
@@ -1005,23 +1031,10 @@ class RLMOEEnv(gym.Env):
             )
         return results
 
-    def training_state(self):
-        return dict(
-            core=self.backend.core,
-            pid=os.getpid(),
-            online_episodes=self.online_episodes,
-            stats=dict(self.backend.stats),
-            rejected_actions=[
-                dict(program=k[0], dataset=k[1], sequence=k[2], reason=v)
-                for k, v in self.failures.items()
-            ],
-        )
-
 
 def make_training_env(
     work, core, timeout, compile_cores, programs, settings, mean, std, rank, workers
 ):
-    # Python/compiler work stays off the benchmark cores and their SMT siblings.
     os.sched_setaffinity(0, compile_cores)
     backend = Backend(
         work, core, timeout, compile_cores=compile_cores, seed_level=settings.seed_level
@@ -1032,7 +1045,6 @@ def make_training_env(
 
 
 def grid_shard(programs, sizes, rank, workers):
-    # Rotate the owner per kernel: four sizes must not map to four size-only workers.
     return [
         p * sizes + d
         for p in range(programs)
@@ -1042,17 +1054,14 @@ def grid_shard(programs, sizes, rank, workers):
 
 
 def add_grid_replay(replay, grid, workers):
-    """Pack real first-action transitions into SB3's vectorized replay rows."""
     records = [
         transition
-        for _, _, transitions in sorted(grid, key=lambda row: row[0])
+        for _, transitions in sorted(grid, key=lambda row: row[0])
         for transition in transitions
     ]
     padding = (-len(records)) % workers
     if padding:
-        records.extend(
-            [records[-1]] * padding
-        )  # Reuse a real replay entry, never invent a label.
+        records.extend([records[-1]] * padding)
     for start in range(0, len(records), workers):
         obs, nxt, actions, rewards, dones, infos = zip(
             *records[start : start + workers]
@@ -1104,7 +1113,12 @@ def corpus_fingerprint(programs):
             *program.utilities.glob("*.[ch]"),
         )
     }
-    return digest({str(p.relative_to(ROOT)): _file_digest(p) for p in sorted(files)})
+    return digest(
+        {
+            str(p.relative_to(Path("/home/naren/dev/holycc"))): _file_digest(p)
+            for p in sorted(files)
+        }
+    )
 
 
 def dqn_class():
@@ -1126,7 +1140,6 @@ def q_ranking(model, observation):
 
 
 def fit_replay(model, updates, batch_size=128, target_interval=250):
-    """Terminal one-step replay already covers the complete action space."""
     from stable_baselines3.common.logger import Logger
 
     model.set_logger(Logger(folder=None, output_formats=[]))
@@ -1142,62 +1155,63 @@ def fit_replay(model, updates, batch_size=128, target_interval=250):
 
 
 def training_args(results=None, **changes):
-    values = dict(
-        out=Path(results) if results is not None else RESULTS,
-        corpus=CORPUS,
-        datasets=list(DATASETS),
-        max_steps=1,
-        runs=5,
-        warmups=1,
-        seed=SEED,
-        size_weight=0.0,
-        energy_weight=0.0,
-        energy_target=1.0,
-        timesteps=UPDATES,
-        prefill=True,
-        core=CORE,
-        timeout=PROCESS_TIMEOUT,
-        device="cuda",
-        learning_starts=128,
-        seed_level=2,
-        offline_one_step=True,
-        worker_cores=TRAIN_CORES,
-        compile_jobs=2,
-        compile_cores=COMPILE_CORES,
-    )
+    values = {
+        "out": Path(results)
+        if results is not None
+        else Path("/home/naren/dev/holycc/results"),
+        "datasets": ["MINI", "SMALL", "MEDIUM", "LARGE"],
+        "max_steps": 1,
+        "runs": 5,
+        "warmups": 1,
+        "seed": SEED,
+        "size_weight": 0.0,
+        "energy_weight": 0.0,
+        "energy_target": 1.0,
+        "timesteps": UPDATES,
+        "prefill": True,
+        "core": CORE,
+        "timeout": PROCESS_TIMEOUT,
+        "device": "cuda",
+        "learning_starts": 128,
+        "seed_level": 2,
+        "offline_one_step": True,
+        "worker_cores": TRAIN_CORES,
+        "compile_jobs": 2,
+        "compile_cores": COMPILE_CORES,
+    }
     return argparse.Namespace(**(values | changes))
 
 
-def evaluation_args(results=None, datasets=DATASETS[1:], **changes):
-    results = Path(results) if results is not None else RESULTS
-    values = dict(
-        model=results / "model.zip",
-        out=results / "evaluation.json",
-        corpus=CORPUS,
-        datasets=list(datasets),
-        split="heldout",
-        programs=None,
-        repeats=15,
-        warmups=2,
-        seed=SEED,
-        resume=False,
-        search_budget=0,
-        eval_cores=TRAIN_CORES,
-        tune_repeats=5,
-        min_gain=0.02,
-        core=CORE,
-        timeout=PROCESS_TIMEOUT,
+def evaluation_args(results=None, datasets=("SMALL", "MEDIUM", "LARGE"), **changes):
+    results = (
+        Path(results) if results is not None else Path("/home/naren/dev/holycc/results")
     )
+    values = {
+        "model": results / "model.zip",
+        "out": results / "evaluation.json",
+        "datasets": list(datasets),
+        "split": "heldout",
+        "programs": None,
+        "repeats": 15,
+        "warmups": 2,
+        "seed": SEED,
+        "resume": False,
+        "search_budget": 0,
+        "eval_cores": TRAIN_CORES,
+        "tune_repeats": 5,
+        "min_gain": 0.02,
+        "core": CORE,
+        "timeout": PROCESS_TIMEOUT,
+    }
     return argparse.Namespace(**(values | changes))
 
 
 def train(args=None):
     args = args if isinstance(args, argparse.Namespace) else training_args(args)
-    start = time.monotonic()
     args.out.mkdir(parents=True, exist_ok=True)
     if (args.out / "model.zip").exists():
         raise ValueError("checkpoint already exists; choose a new output directory")
-    all_programs = discover_programs(args.corpus)
+    all_programs = discover_programs()
     train_names, heldout = choose_split(list(all_programs))
     programs = {n: all_programs[n] for n in train_names}
     settings = Settings(
@@ -1226,7 +1240,6 @@ def train(args=None):
             compile_cores=args.compile_cores,
             seed_level=settings.seed_level,
         )
-        backend.seed_level = settings.seed_level
         mean, std = normalization(
             backend,
             programs,
@@ -1270,7 +1283,7 @@ def train(args=None):
             batch_size=128,
             gamma=1.0,
             train_freq=1,
-            gradient_steps=-1,  # One update per transition, not one per vector step.
+            gradient_steps=-1,
             target_update_interval=250,
             exploration_fraction=0.7,
             exploration_initial_eps=1.0,
@@ -1286,18 +1299,14 @@ def train(args=None):
         padding = 0
         if args.prefill:
             if workers == 1:
-                grid = env.first_action_grid(args.out, compile_jobs=args.compile_jobs)
+                grid = env.first_action_grid(compile_jobs=args.compile_jobs)
             else:
                 shards = env.env_method(
-                    "first_action_grid", args.out, compile_jobs=args.compile_jobs
+                    "first_action_grid", compile_jobs=args.compile_jobs
                 )
                 grid = [case for shard in shards for case in shard]
                 del shards
             padding = add_grid_replay(model.replay_buffer, grid, workers)
-            json_dump(
-                args.out / "labels.json",
-                [row[1] for row in sorted(grid, key=lambda row: row[0])],
-            )
             del grid
         offline = args.offline_one_step and settings.max_steps == 1 and args.prefill
         mode = "offline-contextual" if offline else "online-sequential"
@@ -1307,64 +1316,42 @@ def train(args=None):
             file=sys.stderr,
             flush=True,
         )
-        learning = time.monotonic()
         if offline:
             fit_replay(model, args.timesteps)
         else:
             model.learn(total_timesteps=args.timesteps)
-        learn_seconds = time.monotonic() - learning
         model.save(args.out / "model.zip")
-        worker_states = (
-            [env.training_state()] if workers == 1 else env.env_method("training_state")
-        )
-        stats = (
-            dict(backend.stats)
-            if workers > 1
-            else dict(compile_seconds=0.0, benchmark_seconds=0.0)
-        )
-        for worker in worker_states:
-            for metric, value in worker["stats"].items():
-                stats[metric] = stats.get(metric, 0.0) + value
-        manifest = dict(
-            schema=SCHEMA,
-            recipes=[asdict(r) for r in RECIPES],
-            backend=backend.fingerprint,
-            corpus=corpus_fingerprint(all_programs),
-            settings=asdict(settings),
-            mean=mean.tolist(),
-            std=std.tolist(),
-            training_programs=train_names,
-            heldout_programs=heldout,
-            timesteps=int(model.num_timesteps),
-            requested_budget=args.timesteps,
-            budget_unit="gradient_updates" if offline else "online_transitions",
-            training_mode=mode,
-            prefill_transitions=len(programs)
+        manifest = {
+            "schema": SCHEMA,
+            "recipes": [asdict(r) for r in RECIPES],
+            "backend": backend.fingerprint,
+            "corpus": corpus_fingerprint(all_programs),
+            "settings": asdict(settings),
+            "mean": mean.tolist(),
+            "std": std.tolist(),
+            "training_programs": train_names,
+            "heldout_programs": heldout,
+            "timesteps": int(model.num_timesteps),
+            "requested_budget": args.timesteps,
+            "budget_unit": "gradient_updates" if offline else "online_transitions",
+            "training_mode": mode,
+            "prefill_transitions": len(programs)
             * len(settings.datasets)
             * (len(RECIPES) + 1)
             if args.prefill
             else 0,
-            replay_padding=padding,
-            training_workers=worker_states,
-            training_cores=list(args.worker_cores),
-            compile_cores=list(args.compile_cores),
-            compile_jobs_per_worker=args.compile_jobs,
-            gradient_steps=-1,
-            online_transitions=int(model.num_timesteps),
-            learning_updates=int(model._n_updates),
-            training_measurement_mode="parallel independent physical cores"
+            "replay_padding": padding,
+            "training_cores": list(args.worker_cores),
+            "compile_cores": list(args.compile_cores),
+            "compile_jobs_per_worker": args.compile_jobs,
+            "gradient_steps": -1,
+            "online_transitions": int(model.num_timesteps),
+            "learning_updates": int(model._n_updates),
+            "training_measurement_mode": "parallel independent physical cores"
             if workers > 1
             else "serial",
-            total_seconds=time.monotonic() - start,
-            learn_seconds=learn_seconds,
-            backend_stats=stats,
-            model_sha256=_file_digest(args.out / "model.zip"),
-            rejected_actions=[
-                action
-                for worker in worker_states
-                for action in worker["rejected_actions"]
-            ],
-        )
+            "model_sha256": _file_digest(args.out / "model.zip"),
+        }
         json_dump(args.out / "manifest.json", manifest)
     print(f"Saved {args.out / 'model.zip'}", file=sys.stderr)
 
@@ -1403,14 +1390,6 @@ def load_agent(path, backend, programs):
         or model.action_space.n != len(RECIPES) + 1
     ):
         raise ValueError("checkpoint observation/action dimensions changed; retrain")
-    training_source = manifest["backend"].get("source")
-    runtime_source = backend.fingerprint.get("source")
-    if training_source != runtime_source:
-        manifest["checkpoint_compatibility"] = dict(
-            training_source=training_source,
-            runtime_source=runtime_source,
-            reason=CHECKPOINT_SOURCE_COMPATIBILITY[training_source],
-        )
     return (
         model,
         manifest,
@@ -1486,7 +1465,6 @@ def interleaved(
 def parallel_interleaved(
     backend, binaries, rounds, warmups, seed, cores, *, previous=None, on_round=None
 ):
-    """Concurrent rounds, paired variants per core; publish only complete waves."""
     samples = previous if previous is not None else {key: [] for key in binaries}
     if (
         set(samples) != set(binaries)
@@ -1511,7 +1489,6 @@ def parallel_interleaved(
     for core in cores[: min(width, rounds - completed)]:
         worker = copy.copy(backend)
         worker.core = core
-        worker.stats = dict.fromkeys(backend.stats, 0.0)
         workers.append(worker)
 
     def run_round(worker, index, warm=False):
@@ -1522,35 +1499,27 @@ def parallel_interleaved(
         rng.shuffle(keys)
         return {
             key: worker.sample(binaries[key])
-            | dict(core=worker.core, wave=index // width)
+            | {"core": worker.core, "wave": index // width}
             for key in keys
         }
 
-    try:
-        with ThreadPoolExecutor(max_workers=len(workers)) as pool:
-            for warmup in range(warmups):
-                futures = [
-                    pool.submit(run_round, worker, warmup * width + i, True)
-                    for i, worker in enumerate(workers)
-                ]
-                for future in futures:
-                    future.result()
-            for start in range(completed, rounds, width):
-                indexes = range(start, min(start + width, rounds))
-                futures = [
-                    pool.submit(run_round, workers[i % width], i) for i in indexes
-                ]
-                # No rows are appended until every round in this concurrent wave succeeds.
-                batches = [future.result() for future in futures]
-                for batch in batches:
-                    for key in binaries:
-                        samples[key].append(batch[key])
-                if on_round is not None:
-                    on_round(samples)
-    finally:
-        for worker in workers:
-            for metric, value in worker.stats.items():
-                backend.stats[metric] = backend.stats.get(metric, 0.0) + value
+    with ThreadPoolExecutor(max_workers=len(workers)) as pool:
+        for warmup in range(warmups):
+            futures = [
+                pool.submit(run_round, worker, warmup * width + i, True)
+                for i, worker in enumerate(workers)
+            ]
+            for future in futures:
+                future.result()
+        for start in range(completed, rounds, width):
+            indexes = range(start, min(start + width, rounds))
+            futures = [pool.submit(run_round, workers[i % width], i) for i in indexes]
+            batches = [future.result() for future in futures]
+            for batch in batches:
+                for key in binaries:
+                    samples[key].append(batch[key])
+            if on_round is not None:
+                on_round(samples)
     return samples
 
 
@@ -1568,16 +1537,16 @@ def tune(model, env, program, dataset, policy, args, rng):
                 env.backend, program, dataset, sequence
             )
         except BuildError as error:
-            rejected.append(dict(sequence=sequence, reason=str(error)))
+            rejected.append({"sequence": sequence, "reason": str(error)})
     if policy not in binaries:
         raise BuildError("DQN-only recipe failed; refusing to hide behind a fallback")
     samples = interleaved(env.backend, binaries, args.tune_repeats, 1, rng)
     metrics = {
-        key: dict(
-            time=statistics.median(s["time"] for s in rows),
-            energy=statistics.median(s["energy"] for s in rows),
-            size=binaries[key].stat().st_size,
-        )
+        key: {
+            "time": statistics.median(s["time"] for s in rows),
+            "energy": statistics.median(s["energy"] for s in rows),
+            "size": binaries[key].stat().st_size,
+        }
         for key, rows in samples.items()
     }
     reference = metrics[()] if () in metrics else metrics[policy]
@@ -1587,23 +1556,23 @@ def tune(model, env, program, dataset, policy, args, rng):
     best = min(scores, key=scores.__getitem__)
     if () in scores and scores[()] - scores[best] < math.log1p(args.min_gain):
         best = ()
-    return best, dict(
-        candidate_count=len(binaries),
-        rejected=rejected,
-        samples=[dict(sequence=key, samples=rows) for key, rows in samples.items()],
-        min_gain=args.min_gain,
-    )
+    return best, {
+        "candidate_count": len(binaries),
+        "rejected": rejected,
+        "samples": [
+            {"sequence": key, "samples": rows} for key, rows in samples.items()
+        ],
+        "min_gain": args.min_gain,
+    }
 
 
-def evaluate(args=None, datasets=DATASETS[1:]):
+def evaluate(args=None, datasets=("SMALL", "MEDIUM", "LARGE")):
     args = (
         args
         if isinstance(args, argparse.Namespace)
         else evaluation_args(args, datasets)
     )
-    if args.out.exists() or any(
-        args.out.with_suffix(ext).exists() for ext in (".csv", ".md")
-    ):
+    if args.out.exists():
         raise ValueError(f"report already exists: {args.out}")
     partial = args.out.with_suffix(".partial.json")
     if partial.exists() and not args.resume:
@@ -1618,7 +1587,7 @@ def evaluate(args=None, datasets=DATASETS[1:]):
             args.timeout,
             compile_cores=COMPILE_CORES if parallel else None,
         )
-        programs = discover_programs(args.corpus)
+        programs = discover_programs()
         model, manifest, settings, mean, std = load_agent(args.model, backend, programs)
         train_names, heldout = choose_split(list(programs))
         allowed = {"train": train_names, "heldout": heldout, "all": sorted(programs)}[
@@ -1640,10 +1609,10 @@ def evaluate(args=None, datasets=DATASETS[1:]):
                 min_gain=args.min_gain,
                 seed=args.seed,
                 **(
-                    dict(
-                        measurement_protocol="parallel-rounds",
-                        eval_cores=list(args.eval_cores),
-                    )
+                    {
+                        "measurement_protocol": "parallel-rounds",
+                        "eval_cores": list(args.eval_cores),
+                    }
                     if parallel
                     else {}
                 ),
@@ -1652,16 +1621,11 @@ def evaluate(args=None, datasets=DATASETS[1:]):
         progress = (
             json.loads(partial.read_text())
             if partial.exists()
-            else dict(
-                signature=signature,
-                cases=[],
-                active=None,
-                costs=dict(
-                    selection_seconds=0.0,
-                    correctness_seconds=0.0,
-                    final_measurement_seconds=0.0,
-                ),
-            )
+            else {
+                "signature": signature,
+                "cases": [],
+                "active": None,
+            }
         )
         if progress["signature"] != signature:
             raise ValueError(
@@ -1674,39 +1638,31 @@ def evaluate(args=None, datasets=DATASETS[1:]):
             for dataset in args.datasets:
                 if (name, dataset) in completed:
                     continue
-                # A per-case seed makes interrupted and uninterrupted ordering identical.
                 case_seed = int(digest([args.seed, name, dataset])[:16], 16)
                 rng = random.Random(case_seed)
                 active = progress["active"]
                 if active is None:
-                    start = time.monotonic()
                     policy = policy_rollout(model, env, name, dataset)
                     sequence, tuning = (
                         tune(model, env, program, dataset, policy, args, rng)
                         if args.search_budget
                         else (policy, None)
                     )
-                    progress["costs"]["selection_seconds"] += time.monotonic() - start
-                    start = time.monotonic()
                     correctness = backend.check(program, dataset, sequence)
                     if policy != sequence:
                         correctness["policy"] = backend.check(program, dataset, policy)
                         correctness["passed"] = (
                             correctness["passed"] and correctness["policy"]["passed"]
                         )
-                    progress["costs"]["correctness_seconds"] += time.monotonic() - start
-                    names = (
-                        (*_VARIANTS, "DQN-only") if policy != sequence else _VARIANTS
-                    )
-                    active = dict(
-                        program=name,
-                        dataset=dataset,
-                        policy=list(policy),
-                        sequence=list(sequence),
-                        tuning=tuning,
-                        samples={n: [] for n in names},
-                        correctness=correctness,
-                    )
+                    active = {
+                        "program": name,
+                        "dataset": dataset,
+                        "policy": list(policy),
+                        "sequence": list(sequence),
+                        "tuning": tuning,
+                        "samples": {n: [] for n in _VARIANTS},
+                        "correctness": correctness,
+                    }
                     progress["active"] = active
                     json_dump(partial, progress)
                 if (active["program"], active["dataset"]) != (name, dataset):
@@ -1720,12 +1676,10 @@ def evaluate(args=None, datasets=DATASETS[1:]):
                         backend,
                         program,
                         dataset,
-                        policy if name == "DQN-only" else sequence,
+                        sequence,
                     )
 
-                names = list(active["samples"])
-                # Keep a canonical order even when a JSON checkpoint sorted its keys.
-                names = [n for n in (*_VARIANTS, "DQN-only") if n in names]
+                names = list(_VARIANTS)
                 with ThreadPoolExecutor(
                     max_workers=len(args.eval_cores) if parallel else 1
                 ) as pool:
@@ -1740,7 +1694,6 @@ def evaluate(args=None, datasets=DATASETS[1:]):
                         flush=True,
                     )
 
-                start = time.monotonic()
                 try:
                     if parallel:
                         parallel_interleaved(
@@ -1764,69 +1717,53 @@ def evaluate(args=None, datasets=DATASETS[1:]):
                             on_round=checkpoint_rounds,
                         )
                 finally:
-                    progress["costs"]["final_measurement_seconds"] += (
-                        time.monotonic() - start
-                    )
                     json_dump(partial, progress)
-                row = dict(
-                    program=name,
-                    dataset=dataset,
-                    samples=active["samples"],
-                    correctness=active["correctness"],
-                    tuning=active["tuning"],
-                    sequence=[RECIPES[i].name for i in sequence],
-                    policy_sequence=[RECIPES[i].name for i in policy],
-                    sizes={
+                row = {
+                    "program": name,
+                    "dataset": dataset,
+                    "samples": active["samples"],
+                    "correctness": active["correctness"],
+                    "tuning": active["tuning"],
+                    "sequence": [RECIPES[i].name for i in sequence],
+                    "policy_sequence": [RECIPES[i].name for i in policy],
+                    "sizes": {
                         key: binary.stat().st_size for key, binary in binaries.items()
                     },
-                )
+                }
                 progress["cases"].append(row)
                 progress["active"] = None
                 json_dump(partial, progress)
-        report = dict(
-            cases=progress["cases"],
-            summary=summarize(progress["cases"], args.seed),
-            method=dict(
-                split=args.split,
-                seed_level=settings.seed_level,
-                ir_growth_limits=IR_GROWTH_LIMITS,
-                checkpoint_compatibility=manifest.get("checkpoint_compatibility"),
-                datasets=args.datasets,
-                resumed=args.resume,
-                measurement_protocol="parallel-rounds" if parallel else "serial-rounds",
-                eval_cores=list(args.eval_cores) if parallel else [args.core],
-                timing_condition="concurrent CPU load; not isolated single-core latency"
-                if parallel
-                else "isolated benchmark processes",
-                search_budget=args.search_budget,
-                repeats=args.repeats,
-                energy="kernel user+system CPU seconds, not joules",
-            ),
-            costs=progress["costs"] | backend.stats,
-            training=manifest,
-        )
-        write_report(args.out, report)
+        failures = [
+            f"{c['program']}/{c['dataset']}"
+            for c in progress["cases"]
+            if not c["correctness"]["passed"]
+        ]
+        if failures:
+            raise MeasurementError(
+                "numerical correctness checks failed: " + ", ".join(failures)
+            )
         for dataset in args.datasets:
-            rows = [c for c in report["cases"] if c["dataset"] == dataset]
+            rows = [c for c in progress["cases"] if c["dataset"] == dataset]
             print(
                 table(
                     dataset,
                     [
                         {
-                            v: dict(
-                                runtime=statistics.median(
+                            v: {
+                                "runtime": statistics.median(
                                     s["time"]
                                     for s in c["samples"][
                                         "HolyCC" if v == "holycc" else v
                                     ]
                                 ),
-                                codeSize=c["sizes"]["HolyCC" if v == "holycc" else v],
-                            )
-                            for v in VARIANTS
+                                "codeSize": c["sizes"][
+                                    "HolyCC" if v == "holycc" else v
+                                ],
+                            }
+                            for v in ("O0", "O1", "O2", "O3", "holycc")
                         }
                         for c in rows
                     ],
-                    loaded=parallel,
                 ),
                 end="\n\n",
             )
@@ -1842,7 +1779,11 @@ def main(argv=None):
     args = parser().parse_args(argv)
     try:
         if args.command == "corpus":
-            print(CORPUS)
+            print(
+                Path(
+                    "/home/naren/dev/holycc/test/medium/polybench/polybench-c-4.2.1-beta"
+                )
+            )
             print("\n".join(p.stem for p in corpus()))
         elif args.command == "actions":
             print(" 0  STOP (seed IR, O3 codegen)")
@@ -1858,592 +1799,20 @@ def main(argv=None):
         parser().exit(1, f"holycc: {error}\n")
 
 
-def table(dataset: str, cases: list[dict], loaded=False) -> str:
-    runtime_label = "runtime (s, gmean; concurrent)" if loaded else "runtime (s, gmean)"
-    width = max(18, len(runtime_label))
+def table(dataset: str, cases: list[dict]) -> str:
     lines = [
         dataset,
-        f"|        | {runtime_label:>{width}} | codeSize (B, gmean) |",
-        f"|--------|{'-' * width}:|--------------------:|",
+        "|        |            runtime |            codeSize |",
+        "|--------|-------------------:|--------------------:|",
     ]
-    for variant in VARIANTS:
+    for variant in ("O0", "O1", "O2", "O3", "holycc"):
         runtime = statistics.geometric_mean(c[variant]["runtime"] for c in cases)
         size = statistics.geometric_mean(c[variant]["codeSize"] for c in cases)
-        lines.append(f"| {variant:<6} | {runtime:{width}.9f} | {size:19.1f} |")
+        lines.append(f"| {variant:<6} | {runtime:18.9f} | {size:19.1f} |")
     return "\n".join(lines)
 
 
 _VARIANTS = ("O0", "O1", "O2", "O3", "HolyCC")
-_BASELINES = ("O2", "O3")
-_DRAWS = 2000
-_CI_SCOPE = (
-    "95% paired percentile bootstrap intervals describe measurement variability "
-    "only for this fixed suite, not uncertainty across programs. Interleaved "
-    "round indexes are resampled jointly across variants and metrics within "
-    "each case; cases are resampled independently, never added or removed."
-)
-
-
-def _validate_cases(cases: object) -> None:
-    if not isinstance(cases, list) or not cases:
-        raise ValueError("cases must be a nonempty list")
-    seen = set()
-    for index, case in enumerate(cases):
-        label = f"case {index}"
-        if not isinstance(case, dict):
-            raise ValueError(f"{label} must be a dictionary")
-        for key in ("program", "dataset"):
-            if not isinstance(case.get(key), str) or not case[key].strip():
-                raise ValueError(f"{label}: {key} must be a nonempty string")
-        label = f"{case['program']}/{case['dataset']}"
-        identity = (case["program"], case["dataset"])
-        if identity in seen:
-            raise ValueError(f"duplicate case: {label}")
-        seen.add(identity)
-        correctness = case.get("correctness")
-        if (
-            not isinstance(correctness, dict)
-            or type(correctness.get("passed")) is not bool
-        ):
-            raise ValueError(f"{label}: correctness.passed must be a boolean")
-        for key in ("sequence", "policy_sequence"):
-            sequence = case.get(key)
-            if not isinstance(sequence, list) or any(
-                not isinstance(step, str) or not step.strip() for step in sequence
-            ):
-                raise ValueError(f"{label}: {key} must be a list of recipe names")
-        samples = case.get("samples")
-        if not isinstance(samples, dict):
-            raise ValueError(f"{label}: samples must be a dictionary")
-        missing = set(_VARIANTS) - samples.keys()
-        extra = samples.keys() - set((*_VARIANTS, "DQN-only"))
-        if missing or extra:
-            raise ValueError(
-                f"{label}: missing variants {sorted(missing)}; "
-                f"unexpected variants {sorted(extra, key=str)}"
-            )
-        rounds = None
-        for variant, rows in samples.items():
-            if not isinstance(rows, list) or not rows:
-                raise ValueError(f"{label}/{variant}: samples must be a nonempty list")
-            if rounds is not None and len(rows) != rounds:
-                raise ValueError(
-                    f"{label}: variant sample counts must match aligned rounds"
-                )
-            rounds = len(rows)
-            for round_index, sample in enumerate(rows, 1):
-                location = f"{label}/{variant}/round {round_index}"
-                if not isinstance(sample, dict):
-                    raise ValueError(f"{location}: sample must be a dictionary")
-                for field in ("time", "energy", "wall"):
-                    value = sample.get(field)
-                    if (
-                        isinstance(value, (bool, np.bool_))
-                        or not isinstance(value, Real)
-                        or not math.isfinite(value)
-                        or (value < 0 if field == "energy" else value <= 0)
-                    ):
-                        constraint = "nonnegative" if field == "energy" else "positive"
-                        raise ValueError(
-                            f"{location}: {field} must be finite and {constraint}"
-                        )
-        if any("wave" in row for rows in samples.values() for row in rows):
-            for i, reference in enumerate(samples["HolyCC"]):
-                if "wave" not in reference or "core" not in reference:
-                    raise ValueError(f"{label}: missing parallel wave/core metadata")
-                if any(
-                    row[i].get("wave") != reference["wave"]
-                    or row[i].get("core") != reference["core"]
-                    for row in samples.values()
-                ):
-                    raise ValueError(
-                        f"{label}: variants must have paired wave/core assignments"
-                    )
-
-
-def bootstrap_round_indexes(rows, rng, draws=_DRAWS):
-    if "wave" not in rows[0]:
-        return rng.integers(0, len(rows), size=(draws, len(rows)))
-    groups = {}
-    for index, row in enumerate(rows):
-        groups.setdefault(row["wave"], []).append(index)
-    padded = np.full((len(groups), max(map(len, groups.values()))), -1, dtype=int)
-    for i, indexes in enumerate(groups.values()):
-        padded[i, : len(indexes)] = indexes
-    choices = rng.integers(0, len(groups), size=(draws, len(groups)))
-    return padded[choices].reshape(draws, -1)
-
-
-def bootstrap_medians(values, indexes):
-    sampled = values[np.maximum(indexes, 0)]
-    if (indexes < 0).any():
-        return np.nanquantile(np.where(indexes < 0, np.nan, sampled), 0.5, axis=1)
-    return _median(sampled, axis=1)
-
-
-def _median(values: np.ndarray, axis: int | None = None) -> np.ndarray:
-    # Linear quantile interpolation avoids overflow from summing two large values.
-    return np.quantile(values, 0.5, axis=axis)
-
-
-def _log_ratio(baseline: np.ndarray, target: np.ndarray) -> np.ndarray:
-    # Zero CPU times are resolution-limited, not evidence of infinite efficiency.
-    with np.errstate(divide="ignore", invalid="ignore"):
-        return np.where(
-            (baseline > 0) & (target > 0), np.log(baseline) - np.log(target), np.nan
-        )
-
-
-def _interval(log_value: float, log_draws: np.ndarray) -> dict:
-    def ratio(value: float) -> float:
-        try:
-            result = math.exp(value)
-        except OverflowError as error:
-            raise ValueError(
-                "speedup ratio exceeds the finite floating-point range"
-            ) from error
-        if not math.isfinite(result) or result <= 0:
-            raise ValueError(
-                "speedup ratio is outside the positive floating-point range"
-            )
-        return result
-
-    if not math.isfinite(log_value):
-        return {"value": None, "low": None, "high": None}
-    result = {"value": ratio(log_value), "low": None, "high": None}
-    if np.isfinite(log_draws).all():
-        # Percentiles are taken on ratios, not on their logarithms.
-        with np.errstate(over="ignore", under="ignore"):
-            draws = np.exp(log_draws)
-        if not np.isfinite(draws).all() or (draws <= 0).any():
-            raise ValueError(
-                "bootstrap speedup ratio is outside the positive finite range"
-            )
-        low, high = np.quantile(draws, [0.025, 0.975])
-        result.update(low=float(low), high=float(high))
-    return result
-
-
-def _aggregate(cases: list[dict], logs: list[np.ndarray]) -> np.ndarray:
-    grouped: dict[str, list[np.ndarray]] = {}
-    for case, values in zip(cases, logs):
-        grouped.setdefault(case["program"], []).append(values)
-    return np.mean([np.mean(values, axis=0) for values in grouped.values()], axis=0)
-
-
-def summarize(cases: list[dict], seed: int = 7) -> dict:
-    """Return medians and baseline/HolyCC speedups with 2,000 paired draws.
-
-    Point estimates are ratios of medians. Bootstrap replicates recompute those
-    medians using one shared round-index draw per case. An undefined CPU-proxy
-    point estimate makes its full-suite aggregate undefined. If any replicate
-    is undefined, its entire CI is unavailable (no draws are silently dropped).
-
-    Optional DQN-only results cover the same suite: an unmeasured identical
-    recipe reuses HolyCC samples, while an unmeasured different recipe makes
-    the ablation aggregate unavailable. Inputs are not mutated.
-    """
-    _validate_cases(cases)
-    if type(seed) is not int or seed < 0:
-        raise ValueError("seed must be a nonnegative integer")
-    rng = np.random.default_rng(seed)
-    ablation = any("DQN-only" in case["samples"] for case in cases)
-    metrics = ["time_speedup", "energy_speedup"]
-    if ablation:
-        metrics.append("dqn_only_time_speedup")
-    aggregate_logs = {metric: {base: [] for base in _BASELINES} for metric in metrics}
-    coverage = {
-        "measured_cases": 0,
-        "identical_recipe_cases": 0,
-        "unavailable_cases": 0,
-    }
-    summaries = []
-    for case in cases:
-        samples = case["samples"]
-        indexes = bootstrap_round_indexes(samples["HolyCC"], rng)
-        medians = {}
-        bootstraps = {}
-        row = {
-            "program": case["program"],
-            "dataset": case["dataset"],
-            "correctness_passed": case["correctness"]["passed"],
-        }
-        for field in ("time", "energy"):
-            medians[field], bootstraps[field] = {}, {}
-            for variant in (*_VARIANTS, "DQN-only"):
-                if variant not in samples:
-                    continue
-                values = np.asarray(
-                    [sample[field] for sample in samples[variant]], dtype=float
-                )
-                medians[field][variant] = float(_median(values))
-                bootstraps[field][variant] = bootstrap_medians(values, indexes)
-            row[field] = medians[field]
-        dqn_target = None
-        if ablation:
-            if "DQN-only" in samples:
-                dqn_target = "DQN-only"
-                coverage["measured_cases"] += 1
-            elif case["sequence"] == case["policy_sequence"]:
-                dqn_target = "HolyCC"
-                coverage["identical_recipe_cases"] += 1
-            else:
-                coverage["unavailable_cases"] += 1
-        for metric in metrics:
-            field = "energy" if metric == "energy_speedup" else "time"
-            target = dqn_target if metric == "dqn_only_time_speedup" else "HolyCC"
-            row[metric] = {}
-            for baseline in _BASELINES:
-                if target is None:
-                    values = np.full(_DRAWS + 1, np.nan)
-                else:
-                    point = _log_ratio(
-                        np.asarray(medians[field][baseline]),
-                        np.asarray(medians[field][target]),
-                    )
-                    draws = _log_ratio(
-                        bootstraps[field][baseline], bootstraps[field][target]
-                    )
-                    values = np.concatenate(([float(point)], draws))
-                row[metric][baseline] = _interval(float(values[0]), values[1:])
-                aggregate_logs[metric][baseline].append(values)
-        summaries.append(row)
-    aggregate = {}
-    for metric in metrics:
-        aggregate[metric] = {}
-        for baseline in _BASELINES:
-            values = _aggregate(cases, aggregate_logs[metric][baseline])
-            aggregate[metric][baseline] = _interval(float(values[0]), values[1:])
-    if ablation:
-        aggregate["dqn_only_coverage"] = coverage
-    return {
-        "cases": summaries,
-        "aggregate": aggregate,
-        "bootstrap_samples": _DRAWS,
-        "seed": seed,
-        "bootstrap_unit": "concurrent-wave"
-        if any("wave" in c["samples"]["HolyCC"][0] for c in cases)
-        else "round",
-        "ci_scope": (
-            _CI_SCOPE
-            if not any("wave" in c["samples"]["HolyCC"][0] for c in cases)
-            else "95% paired cluster bootstrap on concurrent measurement waves within each case; "
-            "variants/metrics share wave draws. Four waves at 15 rounds provide limited independent clusters. "
-            "Intervals describe concurrent-load variability, not isolated single-core latency or unseen programs."
-        ),
-    }
-
-
-def _cell(value: object) -> str:
-    return (
-        str(value)
-        .replace("\\", "\\\\")
-        .replace("|", "\\|")
-        .replace("\r", " ")
-        .replace("\n", " ")
-    )
-
-
-def _table(headers: list[str], rows: list[list]) -> str:
-    return "\n".join(
-        [
-            "| " + " | ".join(_cell(value) for value in headers) + " |",
-            "| " + " | ".join("---" for _ in headers) + " |",
-            *("| " + " | ".join(_cell(value) for value in row) + " |" for row in rows),
-        ]
-    )
-
-
-def _speedup(interval: dict) -> str:
-    if interval["value"] is None:
-        return "N/A"
-    value = f"{interval['value']:.4f}x"
-    if interval["low"] is None or interval["high"] is None:
-        return value + " [95% CI: N/A]"
-    return value + f" [{interval['low']:.4f}, {interval['high']:.4f}]"
-
-
-def _json_block(value: object) -> str:
-    text = json.dumps(
-        value, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False
-    )
-    fence = "```"
-    while fence in text:
-        fence += "`"
-    return f"{fence}json\n{text}\n{fence}"
-
-
-def _validate_report(report: dict) -> None:
-    if not isinstance(report, dict):
-        raise ValueError("report must be a dictionary")
-    _validate_cases(report.get("cases"))
-    for key in ("summary", "method", "costs", "training"):
-        if not isinstance(report.get(key), dict):
-            raise ValueError(f"report.{key} must be a dictionary")
-    expected = [(case["program"], case["dataset"]) for case in report["cases"]]
-    rows = report["summary"].get("cases")
-    if (
-        not isinstance(rows, list)
-        or [(row.get("program"), row.get("dataset")) for row in rows] != expected
-    ):
-        raise ValueError("summary cases must match report cases in order")
-    # Validate serializability before publishing any output artifacts.
-    json.dumps(report, allow_nan=False)
-
-
-def render_report(report: dict) -> str:
-    """Render Markdown tables without printing or changing the supplied report."""
-    _validate_report(report)
-    cases, summary = report["cases"], report["summary"]
-    rows = summary["cases"]
-    passed = sum(case["correctness"]["passed"] for case in cases)
-    failed = len(cases) - passed
-    sections = [
-        "# HolyCC benchmark report",
-        f"Correctness: **{passed}/{len(cases)} passed; {failed} failed**.",
-    ]
-    if summary.get("bootstrap_unit") == "concurrent-wave":
-        sections.append(
-            "**CONCURRENT-LOAD EVALUATION:** independent rounds run on multiple P-cores. "
-            "These timings are not isolated single-core latency. Confidence intervals resample "
-            "complete concurrent waves, not individual correlated samples."
-        )
-    if report["method"].get("incomplete_cases"):
-        sections.append(
-            "**INCOMPLETE SUITE:** "
-            + "; ".join(report["method"]["incomplete_cases"])
-            + ". Aggregates cover completed cases only; do not interpret them as full-suite results."
-        )
-    if failed:
-        sections.append(
-            "**WARNING: correctness failures are included in all performance tables and "
-            "aggregates below. These are not correctness-qualified performance results.**"
-        )
-    sections.append(
-        "`time` is kernel elapsed time in seconds. `energy` is a CPU-time proxy: "
-        "kernel user + system CPU seconds, **not joules, measured energy, or instruction "
-        "counts**. Process wall time is exported separately in the raw CSV."
-    )
-    for metric, title in (
-        ("time", "Kernel time (seconds; per-case medians)"),
-        ("energy", "CPU-time energy proxy (CPU seconds; per-case medians)"),
-    ):
-        sections.extend(
-            [
-                f"## {title}",
-                _table(
-                    ["Program", "Dataset", *_VARIANTS],
-                    [
-                        [
-                            row["program"],
-                            row["dataset"],
-                            *(f"{row[metric][variant]:.9g}" for variant in _VARIANTS),
-                        ]
-                        for row in rows
-                    ],
-                ),
-            ]
-        )
-    sections.extend(
-        [
-            "## Per-case HolyCC speedups (95% CI)",
-            "Ratios are baseline / HolyCC; values above 1 favor HolyCC. Both numerator "
-            "and denominator are medians, not medians of roundwise ratios.",
-            _table(
-                [
-                    "Program",
-                    "Dataset",
-                    "O2 time",
-                    "O3 time",
-                    "O2 CPU proxy",
-                    "O3 CPU proxy",
-                ],
-                [
-                    [
-                        row["program"],
-                        row["dataset"],
-                        *(
-                            _speedup(row[metric][base])
-                            for metric in ("time_speedup", "energy_speedup")
-                            for base in _BASELINES
-                        ),
-                    ]
-                    for row in rows
-                ],
-            ),
-            "## Aggregate speedups (equal kernel weight; 95% CI)",
-            "Geometric mean across datasets within each kernel, then geometric mean across "
-            "kernels. No sums of timings or arithmetic averages of speedups are reported.",
-            _table(
-                ["Metric", "O2 / HolyCC", "O3 / HolyCC"],
-                [
-                    [
-                        label,
-                        *(
-                            _speedup(summary["aggregate"][metric][base])
-                            for base in _BASELINES
-                        ),
-                    ]
-                    for metric, label in (
-                        ("time_speedup", "Kernel time"),
-                        ("energy_speedup", "CPU-time proxy"),
-                    )
-                ],
-            ),
-        ]
-    )
-    if "dqn_only_time_speedup" in summary["aggregate"]:
-        coverage = summary["aggregate"]["dqn_only_coverage"]
-        sections.extend(
-            [
-                "## DQN-only ablation (kernel time; 95% CI)",
-                "Ratios are baseline / DQN-only. This separates the policy recipe from "
-                "the final selected recipe. For cases without DQN-only samples, HolyCC "
-                "measurements are reused only if the two recipes are identical. Missing "
-                "measurements for a different recipe make the full-suite aggregate N/A.",
-                f"Coverage: {coverage['measured_cases']} measured cases; "
-                f"{coverage['identical_recipe_cases']} identical-recipe cases reused; "
-                f"{coverage['unavailable_cases']} unavailable cases.",
-                _table(
-                    ["Program", "Dataset", "O2 / DQN-only", "O3 / DQN-only"],
-                    [
-                        [
-                            row["program"],
-                            row["dataset"],
-                            *(
-                                _speedup(row["dqn_only_time_speedup"][base])
-                                for base in _BASELINES
-                            ),
-                        ]
-                        for row in rows
-                    ],
-                ),
-                _table(
-                    ["Scope", "O2 / DQN-only", "O3 / DQN-only"],
-                    [
-                        [
-                            "Reported-case aggregate",
-                            *(
-                                _speedup(
-                                    summary["aggregate"]["dqn_only_time_speedup"][base]
-                                )
-                                for base in _BASELINES
-                            ),
-                        ]
-                    ],
-                ),
-            ]
-        )
-    sections.extend(
-        [
-            "## Correctness and selected recipes",
-            "Recipe lists are ordered; '(none)' denotes no added transformations.",
-            _table(
-                [
-                    "Program",
-                    "Dataset",
-                    "Correctness",
-                    "Selected recipe",
-                    "Policy recipe",
-                ],
-                [
-                    [
-                        case["program"],
-                        case["dataset"],
-                        "PASS" if case["correctness"]["passed"] else "FAIL",
-                        " → ".join(case["sequence"]) or "(none)",
-                        " → ".join(case["policy_sequence"]) or "(none)",
-                    ]
-                    for case in cases
-                ],
-            ),
-        ]
-    )
-    if failed:
-        sections.extend(
-            [
-                "### Failed correctness checks",
-                _json_block(
-                    [
-                        {
-                            "program": case["program"],
-                            "dataset": case["dataset"],
-                            "correctness": case["correctness"],
-                        }
-                        for case in cases
-                        if not case["correctness"]["passed"]
-                    ]
-                ),
-            ]
-        )
-    sections.extend(
-        [
-            "## Methodology",
-            f"Bootstrap draws: {summary['bootstrap_samples']}; "
-            f"NumPy seed: {summary.get('seed', 'not recorded')}. {summary['ci_scope']}",
-            "Pairing assumes sample index identifies the same interleaved round across "
-            "all variants in a case; rows are never sorted by measurement. "
-            "Zero CPU-proxy medians make ratios N/A. If any bootstrap replicate is "
-            "undefined, the complete CI is N/A rather than dropping replicates. "
-            "An unavailable case ratio makes its full-suite aggregate N/A. "
-            "CSV rounds are numbered from 1.",
-            _json_block(report["method"]),
-            "## Costs",
-            _json_block(report["costs"]),
-            "## Training",
-            _json_block(report["training"]),
-        ]
-    )
-    return "\n\n".join(sections) + "\n"
-
-
-def write_report(out: Path, report: dict) -> None:
-    """Write JSON at ``out``, raw paired samples at .csv, and Markdown at .md."""
-    out = Path(out)
-    csv_path, markdown_path = out.with_suffix(".csv"), out.with_suffix(".md")
-    if len({out, csv_path, markdown_path}) != 3:
-        raise ValueError("JSON output path must not collide with .csv or .md sidecars")
-    markdown = render_report(report)
-    parallel_columns = any("wave" in c["samples"]["HolyCC"][0] for c in report["cases"])
-    json_dump(out, report)
-    with csv_path.open("w", newline="", encoding="utf-8") as stream:
-        writer = csv.writer(stream)
-        writer.writerow(
-            [
-                "program",
-                "dataset",
-                "variant",
-                "round",
-                "time_seconds",
-                "energy_proxy_cpu_seconds",
-                "process_wall_seconds",
-            ]
-            + (["cpu_core", "measurement_wave"] if parallel_columns else [])
-        )
-        for case in report["cases"]:
-            variants = (
-                (*_VARIANTS, "DQN-only") if "DQN-only" in case["samples"] else _VARIANTS
-            )
-            for round_index in range(len(case["samples"]["HolyCC"])):
-                for variant in variants:
-                    sample = case["samples"][variant][round_index]
-                    writer.writerow(
-                        [
-                            case["program"],
-                            case["dataset"],
-                            variant,
-                            round_index + 1,
-                            sample["time"],
-                            sample["energy"],
-                            sample["wall"],
-                        ]
-                        + (
-                            [sample.get("core", ""), sample.get("wave", "")]
-                            if parallel_columns
-                            else []
-                        )
-                    )
-    markdown_path.write_text(markdown, encoding="utf-8")
 
 
 if __name__ == "__main__":

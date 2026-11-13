@@ -50,8 +50,9 @@ one warmup for each executable.
 For the default **one-decision horizon**, this grid already covers every action.
 DQN therefore performs **20,000 replay gradient updates**, without re-executing
 20,000 already-profiled decisions. This is terminal contextual DQN: Bellman targets
-reduce to measured rewards. Saved labels are not loaded as a persistent cache.
-Network fitting begins only after the complete grid is available.
+reduce to measured rewards. Measured transitions stay in memory; no label-report
+files or persistent measurement caches are written. Network fitting begins only
+after the complete grid is available.
 
 Actual multi-step phase ordering remains available with `max_steps > 1`.
 That mode uses fresh online interactions to explore ordered compositions;
@@ -73,8 +74,8 @@ labels noisier. Training actors close before evaluation begins; the model is not
 modified by the evaluation protocol.
 
 The process timeout is one hour, including executable initialization. Generated
-artifacts are discarded between episodes. Work-time sums can exceed elapsed
-wall time because compilation and profiling overlap across actors.
+artifacts are discarded between episodes. Per-process cost counters, worker
+telemetry and per-action progress spam are omitted.
 
 ## O2-seeded and O0-seeded experiments
 
@@ -97,15 +98,16 @@ clipped reward. It is not automatically better than starting at O2.
 The requested experiment order is:
 
 ```python
+from pathlib import Path
 import rlmoe as r
 
 # Fresh-run setup; the live V2 checkpoint is retained, not retrained.
 experiments = (
-    ("v2", 2, r.DATASETS, ("SMALL", "MEDIUM", "LARGE")),
+    ("v2", 2, ("MINI", "SMALL", "MEDIUM", "LARGE"), ("SMALL", "MEDIUM", "LARGE")),
     ("v3", 0, ("SMALL", "MEDIUM"), ("SMALL", "MEDIUM")),
 )
 for version, seed, train_sizes, eval_sizes in experiments:
-    out = r.RESULTS / version
+    out = Path("/home/naren/dev/holycc/results") / version
     r.train(r.training_args(out, seed_level=seed, datasets=list(train_sizes)))
     r.evaluate(r.evaluation_args(out, datasets=eval_sizes))
 ```
@@ -120,7 +122,7 @@ with EXTRALARGE remain archived separately. Older 317-input checkpoints are not
 compatible with the new four-size schema. The saved four-size V2 model remains
 compatible with the narrowly reviewed O3-growth correction: its weights and
 original manifest are preserved, other provenance checks remain active, and the
-evaluation report records the training/runtime source hashes.
+loader still checks all other checkpoint integrity fields.
 
 ## Measurement and evaluation
 
@@ -141,23 +143,21 @@ with randomized order. It retains 15 total recorded rounds per variant and two
 warmups per participating core; it does not make any binary multithreaded.
 Compilation of final variants is parallel; array checking remains unchanged.
 
-**These are concurrent-load timings, not isolated single-core latency.** Runtime
-columns explicitly say `concurrent`. For an isolated reference, use the internal
+**These are concurrent-load timings, not isolated single-core latency.** The
+compact columns are named `runtime` and `codeSize`. For an isolated reference, use the internal
 `evaluation_args(..., eval_cores=(4,))` path. Results from the two protocols must
 not be silently mixed. The prior serial partial results remain archived separately.
 
 Complete same-size array dumps are checked against O0 with `atol=1e-2`,
 `rtol=1e-5`, and exact integer comparisons. These are rounded dumps, not
-full-precision internal arrays. Failed cases remain visible.
+full-precision internal arrays. Failed numerical checks prevent printing final
+performance tables.
 
-Reports retain raw samples, selected compositions, DQN-only ablations, stage
-costs and 2,000-draw paired bootstrap confidence intervals. Concurrent rounds
-are committed in complete waves; confidence intervals resample whole waves,
-not correlated rounds independently. Fifteen rounds give only four waves, so
-the independent cluster count is small. Serial evaluation retains round-level
-resampling. These intervals describe the chosen timing conditions on the fixed
-suite, not generalization to arbitrary programs. Parallel CSV records include
-CPU-core and measurement-wave columns.
+Evaluation prints only compact tables, which can be captured as TXT. Raw samples,
+selected compositions, correctness results and CPU-core/wave assignments remain
+in the resume checkpoint. Concurrent rounds are committed in complete
+waves. Detailed reports, DQN-only timing ablations and bootstrap confidence
+intervals are no longer generated.
 Optional bounded DQN-guided autotuning uses separate selection measurements.
 Atomic complete-round/wave evaluation checkpoints support compatible resume without
 retuning saved choices. This is evaluation resume, not training resume.
@@ -167,8 +167,10 @@ retuning saved choices. This is evaluation resume, not training resume.
 `model.zip` contains the learned policy/target and optimizer state.
 `manifest.json` records seed level, normalization, training mode, actual update
 and online-transition counts, corpus/tool fingerprints and worker layout.
-Worker label JSON files retain completed grid cases; `labels.json` combines the
-grid. Detailed evaluation is saved as `evaluation.{json,csv,md}`.
+Grid transitions feed replay directly without separate label JSON exports.
+Final evaluation output is the compact table text. JSON remains necessary
+for training artifacts and atomic `evaluation.partial.json` resume checkpoints;
+no final JSON/CSV/Markdown reports are generated. Existing reports are retained.
 
 `training_args` accepts objective weights, `seed_level`, `max_steps`, `timesteps`,
 `worker_cores`, `compile_jobs`, `device` and `offline_one_step`. The budget means
