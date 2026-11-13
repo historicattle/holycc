@@ -297,7 +297,7 @@ TF32-enabled matrix multiplication. Native benchmark programs remain CPU code.
 | Their SMT siblings | CPUs 3, 5, 7, 9 excluded from application work |
 | Compilation and learner coordination | CPUs 0, 1, 10–15: remaining P-cores/SMT threads and E-cores |
 | DQN tensor operations | RTX 4060 |
-| Final measurements | Serial execution on CPU 4 |
+| Final measurements | Concurrent paired rounds on CPUs 2, 4, 6, 8; optional serial reference on CPU 4 |
 
 Normalization uses eight compiler jobs. Each actor can prepare two recipes
 concurrently. Compilation completes before that actor measures its prepared
@@ -308,7 +308,7 @@ The vectorized online collector is synchronous: slow actors can limit throughput
 Parallel benchmarks also share memory bandwidth, last-level cache and turbo power.
 They accelerate label collection but do not make an individual kernel multithreaded
 or guarantee a proportional speedup. Actor processes are closed and the parent's
-CPU affinity restored before training returns and serial evaluation begins.
+CPU affinity restored before training returns and evaluation begins.
 
 ## 9. Inference and candidate selection
 
@@ -335,22 +335,39 @@ Tuning samples never become final performance samples.
 ## 10. Final measurement, statistics and persistence
 
 `evaluate()` reconstructs the selected programs, verifies output arrays and builds
-real O0/O1/O2/O3/HolyCC binaries. Default final measurement uses two warmups and
-15 fresh rounds. `interleaved()` randomizes variant order within each round and
-appends samples only after every variant completes. A failed selected or DQN-only
-array check remains visible and invalidates correctness-qualified claims.
+real O0/O1/O2/O3/HolyCC binaries. Final variant compilation is parallelized.
+`parallel_interleaved()` runs up to four rounds concurrently, one per P-core.
+Every variant in a round executes sequentially on that round's assigned core,
+with randomized variant order. The protocol retains 15 recorded rounds per
+variant and performs two warmups per participating core. Results are appended
+only after an entire concurrent wave succeeds; a failed wave contributes no
+partial samples. Each recorded sample includes its core and wave index.
+
+This measures concurrent-load performance: shared cache, memory bandwidth and
+turbo limits differ from isolated single-core execution. It accelerates the
+measurement campaign without changing model weights or parallelizing the kernels.
+`interleaved()` retains the isolated, serial-round protocol. Protocol/core settings
+are part of the request signature, so serial and concurrent samples cannot be
+silently combined. A failed selected or DQN-only array check remains visible and
+invalidates correctness-qualified claims.
 
 `summarize()` reports ratios of per-case medians, not medians of roundwise ratios.
-Its 2,000-draw paired bootstrap resamples round indices jointly across variants
-and metrics within a case, independently across cases. Aggregates average log
+Its 2,000-draw paired bootstrap resamples whole concurrent waves jointly across
+variants and metrics within a case, independently across cases. This preserves
+within-wave dependence; the default 15 rounds provide only four independent
+clusters. The last wave can be smaller, and bootstrap draws retain its actual
+size without inventing samples. Serial measurements retain round-level paired
+resampling. Aggregates average log
 speedups across sizes within each kernel, then across kernels with equal weight.
 The intervals describe timing variability on this fixed suite, not generalization
 to arbitrary programs. Undefined CPU-time ratios remain unavailable; cases or
 bootstrap draws are not silently discarded.
 
 `table()` presents each dataset's geometric mean of median runtimes and linked
-binary sizes. `write_report()` stores raw samples and detailed summaries as JSON,
-CSV and Markdown. Compilation, selection, correctness and measurement costs are
+binary sizes; concurrent runtime headers identify the loaded condition.
+`write_report()` stores raw samples and detailed summaries as JSON, CSV and Markdown.
+Parallel CSV adds CPU-core and wave columns, and Markdown explicitly distinguishes
+loaded timing from isolated latency. Compilation, selection, correctness and measurement costs are
 separate; summed parallel work durations can exceed elapsed wall time.
 
 Training persistence consists of:
@@ -366,7 +383,7 @@ Training persistence consists of:
 Fingerprints cover the implementation, Clang/opt binaries, native flags, reference
 core and corpus sources/local headers/utilities. Incompatible checkpoints are
 rejected rather than silently interpreted with new features or actions. A single
-reviewed v4 source revision is compatible with the O3 growth-guard correction;
+reviewed v4 source revision is compatible with the evaluation-only corrections;
 all non-source fingerprint fields, model hash, schema, recipes and network
 input/output dimensions must still match. The original checkpoint and training
 manifest are not rewritten. Evaluation reports record both source hashes and
@@ -374,9 +391,10 @@ the compatibility reason.
 
 Evaluation persistence is independent of training replay. Atomic JSON replacement
 stores completed cases plus an active case's selected sequences, tuning details,
-correctness and complete timing rounds. A request signature binds progress to the
-model, backend, selected cases and measurement methodology. Completed cases are
+correctness and complete timing rounds or concurrent waves. A request signature
+binds progress to the model, backend, selected cases, timing protocol and core
+assignments. Completed cases are
 skipped. For an active case with missing rounds, resumption rebuilds executables,
-repeats warmups and retains completed rounds without reselecting recipes. Per-case
-seeds and skipped shuffle operations preserve remaining round order. Existing
+repeats warmups and retains completed rounds/waves without reselecting recipes.
+Per-case/per-round seeds preserve randomized order across restarts. Existing
 completed reports are not overwritten.

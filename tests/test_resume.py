@@ -288,6 +288,7 @@ class EvaluateResumeTests(unittest.TestCase):
                     warmups=0,
                     search_budget=3,
                     resume=resume,
+                    eval_cores=(rl.CORE,),
                 )
                 | changes
             ),
@@ -498,6 +499,7 @@ class EvaluateResumeTests(unittest.TestCase):
             {"tune_repeats": 6},
             {"min_gain": 0.5},
             {"seed": 8},
+            {"eval_cores": rl.TRAIN_CORES},
         ]
         for change in changes:
             with self.subTest(change=change):

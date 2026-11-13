@@ -69,7 +69,8 @@ CPUs **0, 1, 10–15**, the remaining P-cores/SMT threads and E-cores. Normaliza
 uses eight compiler jobs; each actor can prepare two recipes concurrently.
 Case ownership rotates across kernels and sizes so all LARGE cases cannot land
 on one worker. Shared cache, bandwidth and turbo contention can make training
-labels noisier; final evaluation stays serial on CPU 4 after workers close.
+labels noisier. Training actors close before evaluation begins; the model is not
+modified by the evaluation protocol.
 
 The process timeout is one hour, including executable initialization. Generated
 artifacts are discarded between episodes. Work-time sums can exceed elapsed
@@ -126,16 +127,31 @@ passes disabled. STOP is thus seed IR plus O3 codegen, not an ordinary Clang
 baseline. Every variant uses identical native-target and strict FP flags.
 
 Kernel `CLOCK_MONOTONIC_RAW` timing excludes launch, initialization and cache
-flushing. Final measurements use two warmups and 15 fresh randomized interleaved
-rounds. Complete same-size array dumps are checked against O0 with `atol=1e-2`,
+flushing. Fast evaluation runs up to four independent rounds concurrently on
+CPUs 2, 4, 6 and 8. All variants within a round run sequentially on the same core,
+with randomized order. It retains 15 total recorded rounds per variant and two
+warmups per participating core; it does not make any binary multithreaded.
+Compilation of final variants is parallel; array checking remains unchanged.
+
+**These are concurrent-load timings, not isolated single-core latency.** Runtime
+columns explicitly say `concurrent`. For an isolated reference, use the internal
+`evaluation_args(..., eval_cores=(4,))` path. Results from the two protocols must
+not be silently mixed. The prior serial partial results remain archived separately.
+
+Complete same-size array dumps are checked against O0 with `atol=1e-2`,
 `rtol=1e-5`, and exact integer comparisons. These are rounded dumps, not
 full-precision internal arrays. Failed cases remain visible.
 
 Reports retain raw samples, selected compositions, DQN-only ablations, stage
-costs and 2,000-draw paired bootstrap confidence intervals. These describe timing
-variability on the fixed suite, not generalization to arbitrary programs.
+costs and 2,000-draw paired bootstrap confidence intervals. Concurrent rounds
+are committed in complete waves; confidence intervals resample whole waves,
+not correlated rounds independently. Fifteen rounds give only four waves, so
+the independent cluster count is small. Serial evaluation retains round-level
+resampling. These intervals describe the chosen timing conditions on the fixed
+suite, not generalization to arbitrary programs. Parallel CSV records include
+CPU-core and measurement-wave columns.
 Optional bounded DQN-guided autotuning uses separate selection measurements.
-Atomic per-round evaluation checkpoints support compatible resume without
+Atomic complete-round/wave evaluation checkpoints support compatible resume without
 retuning saved choices. This is evaluation resume, not training resume.
 
 ## Artifacts and internal configuration
@@ -150,7 +166,9 @@ grid. Detailed evaluation is saved as `evaluation.{json,csv,md}`.
 `worker_cores`, `compile_jobs`, `device` and `offline_one_step`. The budget means
 gradient updates in contextual mode and environment transitions in online mode;
 the manifest identifies the unit. `evaluation_args` supports heldout/train/all
-splits, candidate budgets and explicit compatible resume without expanding the CLI.
+splits, candidate budgets, `eval_cores` and explicit compatible resume without
+expanding the CLI. Core assignments and timing protocol are included in resume
+signatures, preventing reuse of serial samples as concurrent measurements.
 
 ## Paper and verification
 

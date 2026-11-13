@@ -9,6 +9,7 @@ os.environ["MKL_NUM_THREADS"] = "1"
 os.environ["OPENBLAS_NUM_THREADS"] = "1"
 
 import argparse
+import copy
 import csv
 import math
 import hashlib
@@ -423,7 +424,7 @@ _RTOL, _ATOL = 1e-5, 1e-2
 SCHEMA = "holycc-sequential-dqn-v4"
 IR_GROWTH_LIMITS = {"default<O3>": 8, "other": 3}
 CHECKPOINT_SOURCE_COMPATIBILITY = {
-    "b0ec30a39e52aaa0f5a5c8a9ae068d3ce8a7548f68d1f966fc95e9c11e9d3a1d": "v4 O3 IR-growth guard correction; features, recipes and learning unchanged",
+    "b0ec30a39e52aaa0f5a5c8a9ae068d3ce8a7548f68d1f966fc95e9c11e9d3a1d": "v4 evaluation corrections; features, recipes and learning unchanged",
 }
 
 
@@ -1181,6 +1182,7 @@ def evaluation_args(results=None, datasets=DATASETS[1:], **changes):
         seed=SEED,
         resume=False,
         search_budget=0,
+        eval_cores=TRAIN_CORES,
         tune_repeats=5,
         min_gain=0.02,
         core=CORE,
@@ -1481,6 +1483,77 @@ def interleaved(
     return samples
 
 
+def parallel_interleaved(
+    backend, binaries, rounds, warmups, seed, cores, *, previous=None, on_round=None
+):
+    """Concurrent rounds, paired variants per core; publish only complete waves."""
+    samples = previous if previous is not None else {key: [] for key in binaries}
+    if (
+        set(samples) != set(binaries)
+        or len({len(rows) for rows in samples.values()}) != 1
+    ):
+        raise ValueError(
+            "parallel samples must contain aligned rounds for the same variants"
+        )
+    completed = len(next(iter(samples.values())))
+    width = len(cores)
+    if completed > rounds or (completed < rounds and completed % width):
+        raise ValueError("parallel resume requires complete measurement waves")
+    for rows in samples.values():
+        for i, row in enumerate(rows):
+            if row.get("core") != cores[i % width] or row.get("wave") != i // width:
+                raise ValueError(
+                    "cannot mix serial timings or different core assignments into parallel rounds"
+                )
+    if completed == rounds:
+        return samples
+    workers = []
+    for core in cores[: min(width, rounds - completed)]:
+        worker = copy.copy(backend)
+        worker.core = core
+        worker.stats = dict.fromkeys(backend.stats, 0.0)
+        workers.append(worker)
+
+    def run_round(worker, index, warm=False):
+        keys = list(binaries)
+        rng = random.Random(
+            int(digest([seed, "warmup" if warm else "round", index])[:16], 16)
+        )
+        rng.shuffle(keys)
+        return {
+            key: worker.sample(binaries[key])
+            | dict(core=worker.core, wave=index // width)
+            for key in keys
+        }
+
+    try:
+        with ThreadPoolExecutor(max_workers=len(workers)) as pool:
+            for warmup in range(warmups):
+                futures = [
+                    pool.submit(run_round, worker, warmup * width + i, True)
+                    for i, worker in enumerate(workers)
+                ]
+                for future in futures:
+                    future.result()
+            for start in range(completed, rounds, width):
+                indexes = range(start, min(start + width, rounds))
+                futures = [
+                    pool.submit(run_round, workers[i % width], i) for i in indexes
+                ]
+                # No rows are appended until every round in this concurrent wave succeeds.
+                batches = [future.result() for future in futures]
+                for batch in batches:
+                    for key in binaries:
+                        samples[key].append(batch[key])
+                if on_round is not None:
+                    on_round(samples)
+    finally:
+        for worker in workers:
+            for metric, value in worker.stats.items():
+                backend.stats[metric] = backend.stats.get(metric, 0.0) + value
+    return samples
+
+
 def tune(model, env, program, dataset, policy, args, rng):
     ir = env.backend.initial_ir(program, dataset)
     ranked = [
@@ -1537,8 +1610,14 @@ def evaluate(args=None, datasets=DATASETS[1:]):
         raise ValueError(
             f"partial report exists: {partial}; use --resume through evaluation_args(resume=True)"
         )
+    parallel = len(args.eval_cores) > 1
     with tempfile.TemporaryDirectory(prefix="holycc-eval-") as work:
-        backend = Backend(Path(work), args.core, args.timeout)
+        backend = Backend(
+            Path(work),
+            args.core,
+            args.timeout,
+            compile_cores=COMPILE_CORES if parallel else None,
+        )
         programs = discover_programs(args.corpus)
         model, manifest, settings, mean, std = load_agent(args.model, backend, programs)
         train_names, heldout = choose_split(list(programs))
@@ -1560,6 +1639,14 @@ def evaluate(args=None, datasets=DATASETS[1:]):
                 tune_repeats=args.tune_repeats,
                 min_gain=args.min_gain,
                 seed=args.seed,
+                **(
+                    dict(
+                        measurement_protocol="parallel-rounds",
+                        eval_cores=list(args.eval_cores),
+                    )
+                    if parallel
+                    else {}
+                ),
             )
         )
         progress = (
@@ -1625,28 +1712,57 @@ def evaluate(args=None, datasets=DATASETS[1:]):
                 if (active["program"], active["dataset"]) != (name, dataset):
                     raise ValueError("partial active case is out of order")
                 policy, sequence = tuple(active["policy"]), tuple(active["sequence"])
-                binaries = {
-                    f"O{level}": backend.build(program, dataset, level=level)
-                    for level in range(4)
-                }
-                binaries["HolyCC"] = sequence_binary(
-                    backend, program, dataset, sequence
-                )
-                if policy != sequence:
-                    binaries["DQN-only"] = sequence_binary(
-                        backend, program, dataset, policy
+
+                def build_variant(name):
+                    if name.startswith("O"):
+                        return backend.build(program, dataset, level=int(name[1:]))
+                    return sequence_binary(
+                        backend,
+                        program,
+                        dataset,
+                        policy if name == "DQN-only" else sequence,
                     )
+
+                names = list(active["samples"])
+                # Keep a canonical order even when a JSON checkpoint sorted its keys.
+                names = [n for n in (*_VARIANTS, "DQN-only") if n in names]
+                with ThreadPoolExecutor(
+                    max_workers=len(args.eval_cores) if parallel else 1
+                ) as pool:
+                    binaries = dict(zip(names, pool.map(build_variant, names)))
+
+                def checkpoint_rounds(_):
+                    json_dump(partial, progress)
+                    print(
+                        f"[eval {name}/{dataset}] {len(active['samples']['HolyCC'])}/{args.repeats} rounds "
+                        f"on cores {args.eval_cores}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
                 start = time.monotonic()
                 try:
-                    interleaved(
-                        backend,
-                        binaries,
-                        args.repeats,
-                        args.warmups,
-                        random.Random(case_seed),
-                        previous=active["samples"],
-                        on_round=lambda _: json_dump(partial, progress),
-                    )
+                    if parallel:
+                        parallel_interleaved(
+                            backend,
+                            binaries,
+                            args.repeats,
+                            args.warmups,
+                            case_seed,
+                            args.eval_cores,
+                            previous=active["samples"],
+                            on_round=checkpoint_rounds,
+                        )
+                    else:
+                        interleaved(
+                            backend,
+                            binaries,
+                            args.repeats,
+                            args.warmups,
+                            random.Random(case_seed),
+                            previous=active["samples"],
+                            on_round=checkpoint_rounds,
+                        )
                 finally:
                     progress["costs"]["final_measurement_seconds"] += (
                         time.monotonic() - start
@@ -1677,6 +1793,11 @@ def evaluate(args=None, datasets=DATASETS[1:]):
                 checkpoint_compatibility=manifest.get("checkpoint_compatibility"),
                 datasets=args.datasets,
                 resumed=args.resume,
+                measurement_protocol="parallel-rounds" if parallel else "serial-rounds",
+                eval_cores=list(args.eval_cores) if parallel else [args.core],
+                timing_condition="concurrent CPU load; not isolated single-core latency"
+                if parallel
+                else "isolated benchmark processes",
                 search_budget=args.search_budget,
                 repeats=args.repeats,
                 energy="kernel user+system CPU seconds, not joules",
@@ -1705,6 +1826,7 @@ def evaluate(args=None, datasets=DATASETS[1:]):
                         }
                         for c in rows
                     ],
+                    loaded=parallel,
                 ),
                 end="\n\n",
             )
@@ -1736,16 +1858,18 @@ def main(argv=None):
         parser().exit(1, f"holycc: {error}\n")
 
 
-def table(dataset: str, cases: list[dict]) -> str:
+def table(dataset: str, cases: list[dict], loaded=False) -> str:
+    runtime_label = "runtime (s, gmean; concurrent)" if loaded else "runtime (s, gmean)"
+    width = max(18, len(runtime_label))
     lines = [
         dataset,
-        "|        | runtime (s, gmean) | codeSize (B, gmean) |",
-        "|--------|-------------------:|--------------------:|",
+        f"|        | {runtime_label:>{width}} | codeSize (B, gmean) |",
+        f"|--------|{'-' * width}:|--------------------:|",
     ]
     for variant in VARIANTS:
         runtime = statistics.geometric_mean(c[variant]["runtime"] for c in cases)
         size = statistics.geometric_mean(c[variant]["codeSize"] for c in cases)
-        lines.append(f"| {variant:<6} | {runtime:18.9f} | {size:19.1f} |")
+        lines.append(f"| {variant:<6} | {runtime:{width}.9f} | {size:19.1f} |")
     return "\n".join(lines)
 
 
@@ -1823,6 +1947,38 @@ def _validate_cases(cases: object) -> None:
                         raise ValueError(
                             f"{location}: {field} must be finite and {constraint}"
                         )
+        if any("wave" in row for rows in samples.values() for row in rows):
+            for i, reference in enumerate(samples["HolyCC"]):
+                if "wave" not in reference or "core" not in reference:
+                    raise ValueError(f"{label}: missing parallel wave/core metadata")
+                if any(
+                    row[i].get("wave") != reference["wave"]
+                    or row[i].get("core") != reference["core"]
+                    for row in samples.values()
+                ):
+                    raise ValueError(
+                        f"{label}: variants must have paired wave/core assignments"
+                    )
+
+
+def bootstrap_round_indexes(rows, rng, draws=_DRAWS):
+    if "wave" not in rows[0]:
+        return rng.integers(0, len(rows), size=(draws, len(rows)))
+    groups = {}
+    for index, row in enumerate(rows):
+        groups.setdefault(row["wave"], []).append(index)
+    padded = np.full((len(groups), max(map(len, groups.values()))), -1, dtype=int)
+    for i, indexes in enumerate(groups.values()):
+        padded[i, : len(indexes)] = indexes
+    choices = rng.integers(0, len(groups), size=(draws, len(groups)))
+    return padded[choices].reshape(draws, -1)
+
+
+def bootstrap_medians(values, indexes):
+    sampled = values[np.maximum(indexes, 0)]
+    if (indexes < 0).any():
+        return np.nanquantile(np.where(indexes < 0, np.nan, sampled), 0.5, axis=1)
+    return _median(sampled, axis=1)
 
 
 def _median(values: np.ndarray, axis: int | None = None) -> np.ndarray:
@@ -1904,8 +2060,7 @@ def summarize(cases: list[dict], seed: int = 7) -> dict:
     summaries = []
     for case in cases:
         samples = case["samples"]
-        count = len(samples["HolyCC"])
-        indexes = rng.integers(0, count, size=(_DRAWS, count))
+        indexes = bootstrap_round_indexes(samples["HolyCC"], rng)
         medians = {}
         bootstraps = {}
         row = {
@@ -1922,7 +2077,7 @@ def summarize(cases: list[dict], seed: int = 7) -> dict:
                     [sample[field] for sample in samples[variant]], dtype=float
                 )
                 medians[field][variant] = float(_median(values))
-                bootstraps[field][variant] = _median(values[indexes], axis=1)
+                bootstraps[field][variant] = bootstrap_medians(values, indexes)
             row[field] = medians[field]
         dqn_target = None
         if ablation:
@@ -1966,7 +2121,16 @@ def summarize(cases: list[dict], seed: int = 7) -> dict:
         "aggregate": aggregate,
         "bootstrap_samples": _DRAWS,
         "seed": seed,
-        "ci_scope": _CI_SCOPE,
+        "bootstrap_unit": "concurrent-wave"
+        if any("wave" in c["samples"]["HolyCC"][0] for c in cases)
+        else "round",
+        "ci_scope": (
+            _CI_SCOPE
+            if not any("wave" in c["samples"]["HolyCC"][0] for c in cases)
+            else "95% paired cluster bootstrap on concurrent measurement waves within each case; "
+            "variants/metrics share wave draws. Four waves at 15 rounds provide limited independent clusters. "
+            "Intervals describe concurrent-load variability, not isolated single-core latency or unseen programs."
+        ),
     }
 
 
@@ -2038,6 +2202,12 @@ def render_report(report: dict) -> str:
         "# HolyCC benchmark report",
         f"Correctness: **{passed}/{len(cases)} passed; {failed} failed**.",
     ]
+    if summary.get("bootstrap_unit") == "concurrent-wave":
+        sections.append(
+            "**CONCURRENT-LOAD EVALUATION:** independent rounds run on multiple P-cores. "
+            "These timings are not isolated single-core latency. Confidence intervals resample "
+            "complete concurrent waves, not individual correlated samples."
+        )
     if report["method"].get("incomplete_cases"):
         sections.append(
             "**INCOMPLETE SUITE:** "
@@ -2234,6 +2404,7 @@ def write_report(out: Path, report: dict) -> None:
     if len({out, csv_path, markdown_path}) != 3:
         raise ValueError("JSON output path must not collide with .csv or .md sidecars")
     markdown = render_report(report)
+    parallel_columns = any("wave" in c["samples"]["HolyCC"][0] for c in report["cases"])
     json_dump(out, report)
     with csv_path.open("w", newline="", encoding="utf-8") as stream:
         writer = csv.writer(stream)
@@ -2247,6 +2418,7 @@ def write_report(out: Path, report: dict) -> None:
                 "energy_proxy_cpu_seconds",
                 "process_wall_seconds",
             ]
+            + (["cpu_core", "measurement_wave"] if parallel_columns else [])
         )
         for case in report["cases"]:
             variants = (
@@ -2265,6 +2437,11 @@ def write_report(out: Path, report: dict) -> None:
                             sample["energy"],
                             sample["wall"],
                         ]
+                        + (
+                            [sample.get("core", ""), sample.get("wave", "")]
+                            if parallel_columns
+                            else []
+                        )
                     )
     markdown_path.write_text(markdown, encoding="utf-8")
 
