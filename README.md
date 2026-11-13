@@ -99,14 +99,22 @@ The requested experiment order is:
 ```python
 import rlmoe as r
 
-for version, seed in (("v2", 2), ("v3", 0)):
+# Fresh-run setup; the live V2 checkpoint is retained, not retrained.
+experiments = (
+    ("v2", 2, r.DATASETS, ("SMALL", "MEDIUM", "LARGE")),
+    ("v3", 0, ("SMALL", "MEDIUM"), ("SMALL", "MEDIUM")),
+)
+for version, seed, train_sizes, eval_sizes in experiments:
     out = r.RESULTS / version
-    r.train(r.training_args(out, seed_level=seed))
-    r.evaluate(r.evaluation_args(out, datasets=("SMALL", "MEDIUM", "LARGE")))
+    r.train(r.training_args(out, seed_level=seed, datasets=list(train_sizes)))
+    r.evaluate(r.evaluation_args(out, datasets=eval_sizes))
 ```
 
-V3 starts only after V2 training and evaluation complete. Both use the same
-active sizes, action space, objective, network and learning budget. Existing
+V3 starts after the current V2 evaluation attempt ends. V3 trains and evaluates
+only SMALL/MEDIUM: 54 training cases and six held-out evaluation cases. V2 remains
+unchanged. Action space, objective, network and learning budget stay the same,
+but the comparison now differs in training sizes as well as IR seed; it is not
+a seed-only ablation. Existing
 checkpoints and completed reports are not silently overwritten; previous runs
 with EXTRALARGE remain archived separately. Older 317-input checkpoints are not
 compatible with the new four-size schema. The saved four-size V2 model remains
