@@ -84,8 +84,9 @@ the agent acts. Ordinary O0 baselines retain normal O0 attributes.
 
 O0's compact loops can expand substantially under LLVM's O3 unrolling. Its IR
 size bound is calibrated against same-input Clang O3 IR, used only as a bound:
-the agent still starts from O0. O2 retains its original input-relative bound.
-Seed level is recorded in the checkpoint manifest and reused for rollout,
+the agent still starts from O0. O2 uses an input-relative bound. Custom recipes
+retain the 3× limit; the standard LLVM O3 recipe allows 8× because its legitimate
+unrolling can exceed 3×. Seed level is recorded in the checkpoint manifest and reused for rollout,
 numerical checks and final binary construction.
 
 Starting from O0 exposes basic cleanup work that an O2 seed has already done.
@@ -107,7 +108,10 @@ V3 starts only after V2 training and evaluation complete. Both use the same
 active sizes, action space, objective, network and learning budget. Existing
 checkpoints and completed reports are not silently overwritten; previous runs
 with EXTRALARGE remain archived separately. Older 317-input checkpoints are not
-compatible with the new four-size schema.
+compatible with the new four-size schema. The saved four-size V2 model remains
+compatible with the narrowly reviewed O3-growth correction: its weights and
+original manifest are preserved, other provenance checks remain active, and the
+evaluation report records the training/runtime source hashes.
 
 ## Measurement and evaluation
 

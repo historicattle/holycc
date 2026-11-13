@@ -421,6 +421,10 @@ BIGRAM_BUCKETS = 128
 _NATIVE_FLAGS = FLAGS[1:]
 _RTOL, _ATOL = 1e-5, 1e-2
 SCHEMA = "holycc-sequential-dqn-v4"
+IR_GROWTH_LIMITS = {"default<O3>": 8, "other": 3}
+CHECKPOINT_SOURCE_COMPATIBILITY = {
+    "b0ec30a39e52aaa0f5a5c8a9ae068d3ce8a7548f68d1f966fc95e9c11e9d3a1d": "v4 O3 IR-growth guard correction; features, recipes and learning unchanged",
+}
 
 
 def digest(value):
@@ -638,8 +642,9 @@ class Backend:
         growth_reference = (
             context[3] if self.seed_level == 0 else min(context[3], ir.stat().st_size)
         )
-        if path.stat().st_size > 3 * growth_reference:
-            raise BuildError(f"{recipe.name}: IR exceeds 3x size limit")
+        limit = IR_GROWTH_LIMITS.get(recipe.pipeline, IR_GROWTH_LIMITS["other"])
+        if path.stat().st_size > limit * growth_reference:
+            raise BuildError(f"{recipe.name}: IR exceeds {limit}x size limit")
         self._inputs[path] = context
         return path
 
@@ -1362,6 +1367,15 @@ def train(args=None):
     print(f"Saved {args.out / 'model.zip'}", file=sys.stderr)
 
 
+def checkpoint_backend_compatible(saved, current):
+    current = json.loads(json.dumps(current))
+    if saved == current:
+        return True
+    if saved.get("source") in CHECKPOINT_SOURCE_COMPATIBILITY and current.get("source"):
+        return (saved | {"source": current["source"]}) == current
+    return False
+
+
 def load_agent(path, backend, programs):
     model_path = path / "model.zip" if path.is_dir() else path
     manifest = json.loads((model_path.parent / "manifest.json").read_text())
@@ -1369,9 +1383,9 @@ def load_agent(path, backend, programs):
         json.dumps([asdict(r) for r in RECIPES])
     ):
         raise ValueError("checkpoint feature/action schema changed; retrain")
-    if manifest["backend"] != json.loads(json.dumps(backend.fingerprint)) or manifest[
-        "corpus"
-    ] != corpus_fingerprint(programs):
+    if not checkpoint_backend_compatible(
+        manifest["backend"], backend.fingerprint
+    ) or manifest["corpus"] != corpus_fingerprint(programs):
         raise ValueError(
             "checkpoint compiler, corpus or implementation changed; retrain"
         )
@@ -1382,6 +1396,19 @@ def load_agent(path, backend, programs):
     )
     backend.seed_level = settings.seed_level
     model = dqn_class().load(model_path, device="cpu")
+    if (
+        model.observation_space.shape != (OBSERVATION_DIM,)
+        or model.action_space.n != len(RECIPES) + 1
+    ):
+        raise ValueError("checkpoint observation/action dimensions changed; retrain")
+    training_source = manifest["backend"].get("source")
+    runtime_source = backend.fingerprint.get("source")
+    if training_source != runtime_source:
+        manifest["checkpoint_compatibility"] = dict(
+            training_source=training_source,
+            runtime_source=runtime_source,
+            reason=CHECKPOINT_SOURCE_COMPATIBILITY[training_source],
+        )
     return (
         model,
         manifest,
@@ -1646,6 +1673,8 @@ def evaluate(args=None, datasets=DATASETS[1:]):
             method=dict(
                 split=args.split,
                 seed_level=settings.seed_level,
+                ir_growth_limits=IR_GROWTH_LIMITS,
+                checkpoint_compatibility=manifest.get("checkpoint_compatibility"),
                 datasets=args.datasets,
                 resumed=args.resume,
                 search_budget=args.search_budget,

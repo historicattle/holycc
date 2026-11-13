@@ -75,9 +75,11 @@ Every variant targets Raptor Lake with identical tuning, no fast-math, FP
 contraction enabled within normal compiler semantics, and no LTO. Benchmark
 arithmetic and dataset initialization are not rewritten by HolyCC.
 
-`opt` verifies transformations. For O2 seeds, transformed IR is bounded by three
-times the smaller of the initial and preceding IR sizes. For O0 seeds, the bound
-uses the larger of the O0 seed and same-input Clang O3 IR sizes. This allows normal
+`opt` verifies transformations. Custom recipes retain a 3× IR-growth bound;
+the standard `default<O3>` recipe has an 8× bound because legitimate LLVM
+unrolling can exceed 3× (notably 3mm/SMALL). For O2 seeds, the reference is the
+smaller of the initial and preceding IR sizes. For O0 seeds, the bound uses the
+larger of the O0 seed and same-input Clang O3 IR sizes. This allows normal
 LLVM unrolling without rejecting the O3 recipe merely because O0 loops are compact;
 the O3 reference contributes only a size bound, never the agent's starting IR. Backend metadata associates each IR with its kernel, dataset and
 array-dump mode; incompatible inputs cannot be linked accidentally.
@@ -363,7 +365,12 @@ Training persistence consists of:
 
 Fingerprints cover the implementation, Clang/opt binaries, native flags, reference
 core and corpus sources/local headers/utilities. Incompatible checkpoints are
-rejected rather than silently interpreted with new features or actions.
+rejected rather than silently interpreted with new features or actions. A single
+reviewed v4 source revision is compatible with the O3 growth-guard correction;
+all non-source fingerprint fields, model hash, schema, recipes and network
+input/output dimensions must still match. The original checkpoint and training
+manifest are not rewritten. Evaluation reports record both source hashes and
+the compatibility reason.
 
 Evaluation persistence is independent of training replay. Atomic JSON replacement
 stores completed cases plus an active case's selected sequences, tuning details,
