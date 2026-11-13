@@ -432,8 +432,8 @@ class EvaluateResumeTests(unittest.TestCase):
 
     def test_stdout_has_only_requested_tables_while_details_go_to_sidecars(self):
         for datasets, filename in (
-            (list(rl.DATASETS[1:]), "four.json"),
-            (["SMALL", "MEDIUM", "LARGE"], "three.json"),
+            (list(rl.DATASETS[1:]), "default.json"),
+            (["SMALL", "MEDIUM"], "two.json"),
         ):
             with (
                 self.subTest(datasets=datasets),

@@ -40,7 +40,7 @@ from gymnasium import spaces
 ROOT = Path(__file__).resolve().parents[1]
 CORPUS = ROOT / "test/medium/polybench/polybench-c-4.2.1-beta"
 RESULTS = ROOT / "results"
-DATASETS = ("MINI", "SMALL", "MEDIUM", "LARGE", "EXTRALARGE")
+DATASETS = ("MINI", "SMALL", "MEDIUM", "LARGE")
 VARIANTS = ("O0", "O1", "O2", "O3", "holycc")
 FLAGS = (
     "--no-default-config",
@@ -154,6 +154,7 @@ floating integer comparisons casts vector_instructions vector_lanes loop_metadat
 memory_bytes constants constant_sum constant_max block_max globals external_calls
 selects divisions switches""".split()
 FEATURE_DIM = 2 * len(OPCODES) + len(STRUCTURAL) + 128
+OBSERVATION_DIM = FEATURE_DIM + len(RECIPES) + len(DATASETS) + 8
 _LABEL = re.compile(r'^([\w.$-]+|"[^"]+"):\s*(?:;.*)?$')
 _VECTOR_TYPE = re.compile(r"<\s*(\d+)\s+x\s+")
 _INTEGER = re.compile(r"(?<![\w.%!])[-+]?\d+(?![\w.])")
@@ -419,7 +420,7 @@ HOLDOUT = ("gemm", "3mm", "floyd-warshall")
 BIGRAM_BUCKETS = 128
 _NATIVE_FLAGS = FLAGS[1:]
 _RTOL, _ATOL = 1e-5, 1e-2
-SCHEMA = "holycc-sequential-dqn-v3"
+SCHEMA = "holycc-sequential-dqn-v4"
 
 
 def digest(value):
@@ -454,10 +455,13 @@ def discover_programs(root=CORPUS):
 class Backend:
     """Fresh builds and measurements in a disposable workspace; no caches."""
 
-    def __init__(self, work, core=CORE, timeout=PROCESS_TIMEOUT, compile_cores=None):
+    def __init__(
+        self, work, core=CORE, timeout=PROCESS_TIMEOUT, compile_cores=None, seed_level=2
+    ):
         self.work = Path(work)
         self.work.mkdir(parents=True, exist_ok=True)
         self.core, self.timeout = core, timeout
+        self.seed_level = seed_level
         self.compile_cores = compile_cores
         self._stats_lock = threading.Lock()
         self._env = dict(os.environ, LC_ALL="C")
@@ -575,13 +579,16 @@ class Backend:
                 path.unlink()
         self._inputs.clear()
 
-    def initial_ir(self, program, dataset, level=2, dump=False):
+    def initial_ir(self, program, dataset, level=None, dump=False):
+        seed = level is None
+        level = self.seed_level if seed else level
         path = self._path(".ll")
         self._compile(
             [
                 "/usr/bin/clang",
                 *FLAGS,
                 f"-O{level}",
+                *(["-Xclang", "-disable-O0-optnone"] if seed and level == 0 else []),
                 f"-D{dataset}_DATASET",
                 "-DPOLYBENCH_TIME",
                 *(["-DPOLYBENCH_DUMP_ARRAYS"] if dump else []),
@@ -594,7 +601,22 @@ class Backend:
                 path,
             ]
         )
-        self._inputs[path] = (program.name, dataset, dump, path.stat().st_size)
+        if seed and level == 0:
+            # O0 frontend scaffolding must not disable the agent's optimization passes.
+            text = re.sub(
+                r"^attributes #\d+ = \{[^\n]*\}$",
+                lambda m: re.sub(r"\b(?:optnone|noinline)\b\s*", "", m[0]),
+                path.read_text(),
+                flags=re.MULTILINE,
+            )
+            path.write_text(text)
+        root_bytes = path.stat().st_size
+        if seed and level == 0:
+            # O3 may legitimately unroll compact O0 loops beyond a 3x input ratio.
+            # Use its size only as a growth bound; the agent still receives O0 IR.
+            reference = self.initial_ir(program, dataset, level=3, dump=dump)
+            root_bytes = max(root_bytes, reference.stat().st_size)
+        self._inputs[path] = (program.name, dataset, dump, root_bytes)
         return path
 
     def transform(self, ir, recipe):
@@ -613,7 +635,10 @@ class Backend:
             ]
         )
         context = self._inputs[ir]
-        if path.stat().st_size > 3 * min(context[3], ir.stat().st_size):
+        growth_reference = (
+            context[3] if self.seed_level == 0 else min(context[3], ir.stat().st_size)
+        )
+        if path.stat().st_size > 3 * growth_reference:
             raise BuildError(f"{recipe.name}: IR exceeds 3x size limit")
         self._inputs[path] = context
         return path
@@ -717,6 +742,7 @@ class Settings:
     energy_weight: float = 0.0
     energy_target: float = 1.0
     action_cost: float = 0.002
+    seed_level: int = 2
 
 
 def objective(metrics, baseline, settings):
@@ -754,7 +780,7 @@ class RLMOEEnv(gym.Env):
         self.cases = [(n, d) for n in sorted(programs) for d in settings.datasets]
         self.n_actions = len(RECIPES) + 1
         self.action_space = spaces.Discrete(self.n_actions)
-        self.observation_dim = FEATURE_DIM + len(RECIPES) + len(DATASETS) + 8
+        self.observation_dim = OBSERVATION_DIM
         self.observation_space = spaces.Box(
             -8.0, 8.0, (self.observation_dim,), np.float32
         )
@@ -904,7 +930,12 @@ class RLMOEEnv(gym.Env):
     def first_action_grid(self, out, compile_jobs=1):
         """Compile each case's recipes concurrently; time them serially per core."""
         results = []
-        shard = list(range(self.worker_rank, len(self.cases), self.worker_count))
+        shard = grid_shard(
+            len(self.programs),
+            len(self.settings.datasets),
+            self.worker_rank,
+            self.worker_count,
+        )
         for number, index in enumerate(shard, 1):
             name, dataset = self.cases[index]
             prefix = f"[core {self.backend.core}] {name}/{dataset}"
@@ -984,12 +1015,24 @@ class RLMOEEnv(gym.Env):
 def make_training_env(
     work, core, timeout, compile_cores, programs, settings, mean, std, rank, workers
 ):
-    # Python/compiler work stays off both benchmark cores and their SMT siblings.
+    # Python/compiler work stays off the benchmark cores and their SMT siblings.
     os.sched_setaffinity(0, compile_cores)
-    backend = Backend(work, core, timeout, compile_cores=compile_cores)
+    backend = Backend(
+        work, core, timeout, compile_cores=compile_cores, seed_level=settings.seed_level
+    )
     env = RLMOEEnv(backend, programs, settings, mean, std)
     env.worker_rank, env.worker_count = rank, workers
     return env
+
+
+def grid_shard(programs, sizes, rank, workers):
+    # Rotate the owner per kernel: four sizes must not map to four size-only workers.
+    return [
+        p * sizes + d
+        for p in range(programs)
+        for d in range(sizes)
+        if (p + d) % workers == rank
+    ]
 
 
 def add_grid_replay(replay, grid, workers):
@@ -1023,11 +1066,20 @@ def normalization(backend, programs, datasets, compile_jobs=1):
     if set(programs) & set(HOLDOUT):
         raise ValueError("held-out kernels must not influence normalization")
     cases = [
-        (p, d, level) for p in programs.values() for d in datasets for level in (2, 3)
+        (p, d, level)
+        for p in programs.values()
+        for d in datasets
+        for level in (None, 3)
     ]
 
     def compile_features(case):
-        return path_features(backend.initial_ir(*case))
+        program, dataset, level = case
+        ir = (
+            backend.initial_ir(program, dataset)
+            if level is None
+            else backend.initial_ir(program, dataset, level)
+        )
+        return path_features(ir)
 
     with ThreadPoolExecutor(max_workers=compile_jobs) as pool:
         matrix = np.stack(list(pool.map(compile_features, cases)))
@@ -1067,6 +1119,22 @@ def q_ranking(model, observation):
     return np.argsort(-values, kind="stable").tolist()
 
 
+def fit_replay(model, updates, batch_size=128, target_interval=250):
+    """Terminal one-step replay already covers the complete action space."""
+    from stable_baselines3.common.logger import Logger
+
+    model.set_logger(Logger(folder=None, output_formats=[]))
+    for start in range(0, updates, target_interval):
+        count = min(target_interval, updates - start)
+        model.train(gradient_steps=count, batch_size=batch_size)
+        model.q_net_target.load_state_dict(model.q_net.state_dict())
+        print(
+            f"DQN replay updates: {start + count}/{updates}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
 def training_args(results=None, **changes):
     values = dict(
         out=Path(results) if results is not None else RESULTS,
@@ -1085,6 +1153,8 @@ def training_args(results=None, **changes):
         timeout=PROCESS_TIMEOUT,
         device="cuda",
         learning_starts=128,
+        seed_level=2,
+        offline_one_step=True,
         worker_cores=TRAIN_CORES,
         compile_jobs=2,
         compile_cores=COMPILE_CORES,
@@ -1132,6 +1202,7 @@ def train(args=None):
         args.size_weight,
         args.energy_weight,
         args.energy_target,
+        seed_level=args.seed_level,
     )
     workers = len(args.worker_cores)
     with (
@@ -1146,7 +1217,9 @@ def train(args=None):
             args.core,
             args.timeout,
             compile_cores=args.compile_cores,
+            seed_level=settings.seed_level,
         )
+        backend.seed_level = settings.seed_level
         mean, std = normalization(
             backend,
             programs,
@@ -1219,14 +1292,19 @@ def train(args=None):
                 [row[1] for row in sorted(grid, key=lambda row: row[0])],
             )
             del grid
+        offline = args.offline_one_step and settings.max_steps == 1 and args.prefill
+        mode = "offline-contextual" if offline else "online-sequential"
         print(
-            f"DQN: {args.timesteps} fresh online decisions, max_steps={settings.max_steps}, "
+            f"DQN: mode={mode}, budget={args.timesteps}, seed=O{settings.seed_level}, "
             f"device={args.device}, benchmark cores={args.worker_cores}",
             file=sys.stderr,
             flush=True,
         )
         learning = time.monotonic()
-        model.learn(total_timesteps=args.timesteps)
+        if offline:
+            fit_replay(model, args.timesteps)
+        else:
+            model.learn(total_timesteps=args.timesteps)
         learn_seconds = time.monotonic() - learning
         model.save(args.out / "model.zip")
         worker_states = (
@@ -1250,7 +1328,10 @@ def train(args=None):
             std=std.tolist(),
             training_programs=train_names,
             heldout_programs=heldout,
-            timesteps=args.timesteps,
+            timesteps=int(model.num_timesteps),
+            requested_budget=args.timesteps,
+            budget_unit="gradient_updates" if offline else "online_transitions",
+            training_mode=mode,
             prefill_transitions=len(programs)
             * len(settings.datasets)
             * (len(RECIPES) + 1)
@@ -1299,6 +1380,7 @@ def load_agent(path, backend, programs):
     settings = Settings(
         **(manifest["settings"] | {"datasets": tuple(manifest["settings"]["datasets"])})
     )
+    backend.seed_level = settings.seed_level
     model = dqn_class().load(model_path, device="cpu")
     return (
         model,
@@ -1563,6 +1645,7 @@ def evaluate(args=None, datasets=DATASETS[1:]):
             summary=summarize(progress["cases"], args.seed),
             method=dict(
                 split=args.split,
+                seed_level=settings.seed_level,
                 datasets=args.datasets,
                 resumed=args.resume,
                 search_budget=args.search_budget,
@@ -1611,7 +1694,7 @@ def main(argv=None):
             print(CORPUS)
             print("\n".join(p.stem for p in corpus()))
         elif args.command == "actions":
-            print(" 0  STOP (O2 IR, O3 codegen)")
+            print(" 0  STOP (seed IR, O3 codegen)")
             for action, recipe in enumerate(RECIPES, 1):
                 print(
                     f"{action:2}  {recipe.name}: {recipe.pipeline} {' '.join(recipe.flags)}"

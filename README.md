@@ -1,7 +1,7 @@
 # HolyCC
 
-Native LLVM 23 optimization using **DQN only**. All application code lives in
-`src/rlmoe.py`; the CLI still has only four commands:
+Native LLVM 23 recipe selection using **DQN only**. All application code is in
+`src/rlmoe.py`; `DEVELOPERS.md` explains its architecture and numerical semantics.
 
 ```sh
 uv sync --locked
@@ -11,48 +11,21 @@ uv run holycc train
 uv run holycc eval
 ```
 
-This is a local Raptor Lake / RTX 4060 project. The fixed corpus is
-`test/medium/polybench/polybench-c-4.2.1-beta`. Compiler and measurement caches
-remain removed. Installed tools and the corpus location are assumed, not probed.
+The CLI has only these four commands. This is a local Raptor Lake / RTX 4060
+project with a fixed PolyBench tree at
+`test/medium/polybench/polybench-c-4.2.1-beta`. No compiler or measurement cache
+is used, and tools/corpus locations are assumed rather than probed.
 
-## Restored functionality
+## Data and objective
 
-- Sequential LLVM phase ordering: ordered compositions, STOP, nonterminal
-  transitions, replay, Bellman bootstrapping and periodic target-network updates.
-- Runtime, linked-binary size and CPU-time-proxy budget objectives.
-- Kernel-grouped train/holdout splits, with no normalization or replay leakage.
-- DQN-guided fixed-budget autotuning, separate final measurements and DQN-only
-  ablations when the tuned recipe differs.
-- Paired bootstrap confidence intervals, detailed Markdown/JSON/CSV reports,
-  compilation/selection/checking/measurement costs and checkpoint manifests.
-- Atomic round checkpoints and explicit evaluation resume, without repeating
-  completed rounds, retuning or rechecking saved selections.
-- Numerical checks on the complete selected compositions, measurement parsing,
-  process timeouts, IR-growth rejection and explicit failed-action rewards.
+**EXTRALARGE is excluded.** Training uses all 27 non-held-out kernels at MINI,
+SMALL, MEDIUM and LARGE: 108 cases. `gemm`, `3mm` and `floyd-warshall` are held
+out at every size, including normalization and first-action profiling. Copies
+of the corpus and `Nussinov.orig.c` do not count as extra programs.
 
-The latter checks are retained with the restored regression suite: invalid or
-incorrect transformations must not be counted as performance improvements.
-There are still no doctor, cache, prefill, split or warmup CLI options.
-
-## Training and objectives
-
-All five sizes are used: **MINI, SMALL, MEDIUM, LARGE, EXTRALARGE**. Copies of
-the corpus and `Nussinov.orig.c` are not additional programs. Restoring holdout
-isolation means **27 training kernels × 5 sizes**, with `gemm`, `3mm` and
-`floyd-warshall` excluded from training and normalization at every size.
-
-The state retains the original 317 inputs: opcode/vector histograms, structural
-statistics, opcode bigrams, recipe counts, input size, progress and objective
-context. Normalization includes O2 and O3 IR from training kernels only.
-
-The default remains the pre-simplification **one-decision** setting, for a
-comparable baseline; `max_steps=3` enables actual sequential phase ordering.
-The DQN uses Stable-Baselines3, a 256×256 MLP, learning rate `3e-4`, replay
-capacity 50,000, batch 128, gamma 1, target update interval 250 decisions
-(rounded to vector-rollout granularity),
-epsilon 1 → 0.05, and 20,000 fresh online decisions. The exhaustive first-action
-grid initializes replay. A case shares its measured O2-seeded starting state
-across that grid; transformations and action measurements are always fresh.
+The 316-input state combines opcode/vector histograms, structural statistics,
+opcode bigrams, recipe counts, four size indicators and objective/progress context.
+Normalization uses seed-level and O3 IR from training kernels only.
 
 ```text
 cost = log(time / initial_time)
@@ -62,99 +35,124 @@ reward = clip(10 * (previous_cost - next_cost - 0.002), -10, 10)
 STOP reward = 0
 ```
 
-Size/energy weights default to zero: the default objective is runtime. Energy
-is kernel user+system **CPU seconds, not joules**. No energy-hardware access is
-needed. The DQN runs on CUDA with fused Adam and TF32-enabled matrix products;
-CPU inference avoids tiny GPU transfers. Training now uses **four independent
-workers on physical P-cores (logical CPUs 2, 4, 6 and 8)**, with their SMT
-siblings 3, 5, 7 and 9 left idle. Each worker times one executable at a time,
-but the workers run concurrently. Normalization uses eight compiler jobs,
-and each training worker can compile two recipes concurrently. Compilation
-and learner coordination use CPUs 0, 1, 10–15: the remaining two P-cores
-(including their SMT threads) and four E-cores. They stay off the benchmark
-cores and their SMT siblings.
+Size/energy weights default to zero. Energy is kernel user+system **CPU seconds,
+not joules**. The objective is runtime by default. Compiler failures, invalid
+measurements and rejected IR growth terminate an action with a penalty rather
+than inventing a successful transition.
 
-DQN still receives 20,000 total online transitions, not 20,000 per worker.
-Gradient steps scale with transitions (`gradient_steps=-1`), preserving one
-learning update per transition after learning starts; the target-network and
-exploration schedules also count total transitions. Incomplete first-action replay rows
-repeat real replay entries to fill the last four-environment row; this is
-recorded as `replay_padding`, never fabricated as a measurement.
+## Training without redundant profiling
 
-Parallel training measurements can compete for shared cache, memory bandwidth
-and turbo power. **Final evaluation remains serial on CPU 4**, after the
-training workers have exited. There is no claim that parallel labels are as
-quiet as serial labels or that throughput doubles on every kernel. Generated
-build files are discarded between episodes; there is no persistent build,
-timing, correctness or transition cache.
+The first-action grid measures STOP and all 16 recipes for every case: 1,836
+unique transitions. Each case shares its freshly measured starting state;
+its action measurements and compilation are fresh. Five recorded runs follow
+one warmup for each executable.
 
-`train` saves `model.zip`, `manifest.json` and first-action `labels.json` under
-`results/`. Existing checkpoints are not silently overwritten. Without caches,
-fresh online training on the full-size corpus can take many hours or days.
-The per-process timeout is **3,600 seconds (one hour)** for both training and
-evaluation, including EXTRALARGE executions; it was increased from 120 seconds.
-Per-action and per-worker online-episode progress goes to stderr;
-`labels-worker-0.json` through `labels-worker-3.json` retain completed first-action
-cases before the combined `labels.json` is ready. The manifest records worker
-cores/PIDs, compiler configuration and actual transition/update counts.
-Summed compiler/benchmark work times can exceed elapsed wall time with workers.
+For the default **one-decision horizon**, this grid already covers every action.
+DQN therefore performs **20,000 replay gradient updates**, without re-executing
+20,000 already-profiled decisions. This is terminal contextual DQN: Bellman targets
+reduce to measured rewards. Saved labels are not loaded as a persistent cache.
+Network fitting begins only after the complete grid is available.
 
-## Evaluation and output
+Actual multi-step phase ordering remains available with `max_steps > 1`.
+That mode uses fresh online interactions to explore ordered compositions;
+`gradient_steps=-1` preserves one update per collected transition after learning
+starts. One-step online collection also remains available explicitly.
 
-Default `eval` evaluates the three held-out kernels and prints exactly four
-compact tables: SMALL, MEDIUM, LARGE, EXTRALARGE. Each table has rows
-O0, O1, O2, O3, holycc and columns runtime and codeSize. Runtime is the geometric
-mean of per-kernel median seconds; codeSize is geometric-mean linked executable
-bytes. Final measurements use 15 fresh randomized, interleaved rounds after
-two warmups. Detailed reporting goes to `results/evaluation.{json,csv,md}`.
+Both modes use a 256×256 MLP, learning rate `3e-4`, replay capacity 50,000,
+batch 128, gamma 1, Huber loss and gradient clipping at 10. The learner uses CUDA,
+fused Adam and TF32-enabled matrix products. The initial grid is real program
+execution, not GPU work; its runtime still depends on the kernel/input size.
 
-Reports include 2,000-draw paired bootstrap intervals with equal kernel weight
-and equal size weight within each kernel. They describe timing variability on
-the fixed suite, not uncertainty over arbitrary programs. Failed correctness
-cases remain visible rather than being discarded from performance summaries.
+Four independent profiling actors use logical CPUs **2, 4, 6, 8**: four distinct
+P-cores. Their SMT siblings remain idle. Compilers and learner coordination use
+CPUs **0, 1, 10–15**, the remaining P-cores/SMT threads and E-cores. Normalization
+uses eight compiler jobs; each actor can prepare two recipes concurrently.
+Case ownership rotates across kernels and sizes so all LARGE cases cannot land
+on one worker. Shared cache, bandwidth and turbo contention can make training
+labels noisier; final evaluation stays serial on CPU 4 after workers close.
 
-All variants use the same native target and strict floating-point flags.
-O0–O3 use real matching Clang optimization/codegen levels. HolyCC transforms O2
-IR and uses O3 backend code generation with the middle end disabled. STOP is
-O2 IR + O3 codegen, not necessarily a byte-identical O2 executable. Kernel
-`CLOCK_MONOTONIC_RAW` timing excludes initialization, launch and cache flushing.
-Array checks use PolyBench's rounded dumps, not full-precision internal arrays.
+The process timeout is one hour, including executable initialization. Generated
+artifacts are discarded between episodes. Work-time sums can exceed elapsed
+wall time because compilation and profiling overlap across actors.
 
-## Versioned runs and internal configuration
+## O2-seeded and O0-seeded experiments
 
-Keep the CLI small; configure experiments through the Python entry points:
+The reference seed is Clang O2 IR. The O0 experiment emits unoptimized Clang IR,
+disables `optnone`, and removes frontend-generated `noinline` attributes so `opt`
+can actually transform it. No extra SSA/scalar cleanup pipeline is applied before
+the agent acts. Ordinary O0 baselines retain normal O0 attributes.
+
+O0's compact loops can expand substantially under LLVM's O3 unrolling. Its IR
+size bound is calibrated against same-input Clang O3 IR, used only as a bound:
+the agent still starts from O0. O2 retains its original input-relative bound.
+Seed level is recorded in the checkpoint manifest and reused for rollout,
+numerical checks and final binary construction.
+
+Starting from O0 exposes basic cleanup work that an O2 seed has already done.
+It may be slower and need different recipes; large gains can also saturate the
+clipped reward. It is not automatically better than starting at O2.
+
+The requested experiment order is:
 
 ```python
 import rlmoe as r
 
-out = r.RESULTS / "v2"
-r.train(r.training_args(out))  # reference defaults; max_steps=3 enables compositions
-r.evaluate(r.evaluation_args(
-    out, datasets=("SMALL", "MEDIUM", "LARGE"),
-))  # search_budget=8 enables separate DQN-guided autotuning
+for version, seed in (("v2", 2), ("v3", 0)):
+    out = r.RESULTS / version
+    r.train(r.training_args(out, seed_level=seed))
+    r.evaluate(r.evaluation_args(out, datasets=("SMALL", "MEDIUM", "LARGE")))
 ```
 
-`training_args` also accepts `size_weight`, `energy_weight`, `energy_target`,
-`timesteps`, `runs`, `device`, `worker_cores`, and `compile_jobs`. Set
-`worker_cores=(4,)` for a serial training comparison. `evaluation_args` accepts `split` (`heldout`,
-`train`, `all`), `programs`, `search_budget`, `tune_repeats`, `min_gain`, and
-`resume`. A budget of zero means greedy DQN only. Other budgets include the
-policy composition, STOP, LLVM O3, then Q-ranked candidates; tuning timings
-are never reused as final samples. Changed evaluation requests or checkpoints
-cannot reuse incompatible progress.
+V3 starts only after V2 training and evaluation complete. Both use the same
+active sizes, action space, objective, network and learning budget. Existing
+checkpoints and completed reports are not silently overwritten; previous runs
+with EXTRALARGE remain archived separately. Older 317-input checkpoints are not
+compatible with the new four-size schema.
 
-To resume an interrupted evaluation, repeat the exact request with
-`resume=True`; the `.partial.json` file retains complete rounds. Historical
-results and the lean revision's measurements are not results for this restored
-implementation. Neither the old model nor `model.pt` is a compatible checkpoint.
-Beating O2 / matching O3 remains a benchmark goal, not a guaranteed outcome.
+## Measurement and evaluation
+
+Default evaluation prints three compact tables: SMALL, MEDIUM and LARGE. Rows
+are O0, O1, O2, O3 and holycc; columns are runtime and codeSize. Each table covers
+the three held-out kernels. Runtime is geometric-mean per-kernel median seconds;
+codeSize is geometric-mean linked executable bytes, not text-section bytes.
+
+O0–O3 use genuine matching Clang middle-end/backend levels. HolyCC transforms
+the selected seed and always uses O3 backend code generation with middle-end
+passes disabled. STOP is thus seed IR plus O3 codegen, not an ordinary Clang
+baseline. Every variant uses identical native-target and strict FP flags.
+
+Kernel `CLOCK_MONOTONIC_RAW` timing excludes launch, initialization and cache
+flushing. Final measurements use two warmups and 15 fresh randomized interleaved
+rounds. Complete same-size array dumps are checked against O0 with `atol=1e-2`,
+`rtol=1e-5`, and exact integer comparisons. These are rounded dumps, not
+full-precision internal arrays. Failed cases remain visible.
+
+Reports retain raw samples, selected compositions, DQN-only ablations, stage
+costs and 2,000-draw paired bootstrap confidence intervals. These describe timing
+variability on the fixed suite, not generalization to arbitrary programs.
+Optional bounded DQN-guided autotuning uses separate selection measurements.
+Atomic per-round evaluation checkpoints support compatible resume without
+retuning saved choices. This is evaluation resume, not training resume.
+
+## Artifacts and internal configuration
+
+`model.zip` contains the learned policy/target and optimizer state.
+`manifest.json` records seed level, normalization, training mode, actual update
+and online-transition counts, corpus/tool fingerprints and worker layout.
+Worker label JSON files retain completed grid cases; `labels.json` combines the
+grid. Detailed evaluation is saved as `evaluation.{json,csv,md}`.
+
+`training_args` accepts objective weights, `seed_level`, `max_steps`, `timesteps`,
+`worker_cores`, `compile_jobs`, `device` and `offline_one_step`. The budget means
+gradient updates in contextual mode and environment transitions in online mode;
+the manifest identifies the unit. `evaluation_args` supports heldout/train/all
+splits, candidate budgets and explicit compatible resume without expanding the CLI.
 
 ## Paper and verification
 
-Inspired by [MileStone, arXiv:2605.23435](https://arxiv.org/abs/2605.23435),
-particularly §§4.2.1–4.2.2. This implementation uses measured LLVM recipe rewards
-and explicit IR features, not the paper's graph predictor or node annotations.
-There is no PPO; the paper's headline improvement is not a DQN guarantee.
+Inspired by [MileStone, arXiv:2605.23435](https://arxiv.org/abs/2605.23435), especially
+its DQN discussion. HolyCC uses measured LLVM recipe rewards and explicit IR
+features, not its graph predictor, node annotations or PPO implementation.
 
 ```sh
 PYTHONPATH=src uv run python -m unittest discover -s tests -v
@@ -162,14 +160,8 @@ PYTHONPATH=src HOLYCC_INTEGRATION=1 uv run python -m unittest discover -s tests 
 ruff check src/rlmoe.py tests
 ```
 
-All **95 tests passed**, including native LLVM, four-worker training and CUDA updates. The original
-65-test suite is restored and adapted to the single-file layout,
-four-command CLI and no-cache semantics. Added tests cover nonterminal DQN
-updates, real CPU/CUDA training, ordered policy rollout, autotuning, split
-isolation, resume ordering, failed ablations and compact stdout tables. Parallel
-regressions cover disjoint case sharding, actual compiler overlap, replay
-packing, equal learning budgets, CPU affinity restoration and worker cleanup.
-Native tests check every recipe's 2mm/MINI arrays against O0. Golden IR hashes
-from the pre-simplification backend verify O0–O3, every recipe and an ordered
-composition on this machine's LLVM 23.1.5. These are regression checks, not proof
-that a newly trained policy preserves full-suite runtime performance.
+The restored original suite and additional regressions cover sequential DQN,
+objectives, split isolation, reporting/resume, four-core profiling, budgets,
+finite-grid fitting, O0 seed preparation and checkpoint/evaluation consistency.
+Native checks compare recipe output arrays and retain pre-simplification O2 IR
+goldens. These are regression evidence, not a guarantee of an O2/O3 runtime win.

@@ -24,7 +24,7 @@ class ParallelTrainingTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
 
-    def env(self, rank=0, workers=1):
+    def env(self, rank=0, workers=1, datasets=("MINI", "SMALL")):
         directory = self.root / f"worker-{rank}"
         directory.mkdir()
         backend = FakeBackend(directory)
@@ -32,7 +32,7 @@ class ParallelTrainingTests(unittest.TestCase):
         env = rl.RLMOEEnv(
             backend,
             programs(directory, ("2mm", "atax")),
-            rl.Settings(datasets=("MINI", "SMALL"), max_steps=3),
+            rl.Settings(datasets=datasets, max_steps=3),
             np.zeros(rl.FEATURE_DIM),
             np.ones(rl.FEATURE_DIM),
         )
@@ -94,8 +94,8 @@ class ParallelTrainingTests(unittest.TestCase):
                     lambda env: env.first_action_grid(self.root, compile_jobs=2), envs
                 )
             )
-        self.assertEqual([row[0] for row in shards[0]], [0, 2])
-        self.assertEqual([row[0] for row in shards[1]], [1, 3])
+        self.assertEqual([row[0] for row in shards[0]], [0, 3])
+        self.assertEqual([row[0] for row in shards[1]], [1, 2])
         rows = [row for shard in shards for row in shard]
         self.assertEqual(
             len(rows), len({(row[1]["program"], row[1]["dataset"]) for row in rows})
@@ -106,7 +106,13 @@ class ParallelTrainingTests(unittest.TestCase):
             self.assertTrue(all(not t[4] for t in transitions[1:]))
             self.assertEqual(
                 label["core"],
-                rl.TRAIN_CORES[0] if label["dataset"] == "MINI" else rl.TRAIN_CORES[1],
+                rl.TRAIN_CORES[
+                    (
+                        (0 if label["program"] == "2mm" else 1)
+                        + (label["dataset"] == "SMALL")
+                    )
+                    % 2
+                ],
             )
         self.assertEqual(
             len(json.loads((self.root / "labels-worker-0.json").read_text())), 2
@@ -116,7 +122,7 @@ class ParallelTrainingTests(unittest.TestCase):
         )
 
     def test_four_worker_grid_shards_are_disjoint_and_complete(self):
-        envs = [self.env(rank, 4) for rank in range(4)]
+        envs = [self.env(rank, 4, datasets=rl.DATASETS) for rank in range(4)]
         with contextlib.redirect_stderr(io.StringIO()), ThreadPoolExecutor(4) as pool:
             shards = list(
                 pool.map(
@@ -124,16 +130,17 @@ class ParallelTrainingTests(unittest.TestCase):
                 )
             )
         self.assertEqual(
-            [[row[0] for row in shard] for shard in shards], [[0], [1], [2], [3]]
+            [[row[0] for row in shard] for shard in shards],
+            [[0, 7], [1, 4], [2, 5], [3, 6]],
         )
         self.assertEqual(
             [shard[0][1]["core"] for shard in shards], list(rl.TRAIN_CORES)
         )
-        self.assertEqual(sum(len(row[2]) for shard in shards for row in shard), 4 * 17)
+        self.assertEqual(sum(len(row[2]) for shard in shards for row in shard), 8 * 17)
         for rank in range(4):
             self.assertEqual(
                 len(json.loads((self.root / f"labels-worker-{rank}.json").read_text())),
-                1,
+                2,
             )
 
     def test_recipe_compilation_overlaps_but_finishes_before_action_measurements(self):
@@ -193,8 +200,8 @@ class ParallelTrainingTests(unittest.TestCase):
 
         def record(i):
             return (
-                np.full(317, i),
-                np.full(317, i + 1),
+                np.full(rl.OBSERVATION_DIM, i),
+                np.full(rl.OBSERVATION_DIM, i + 1),
                 i,
                 float(i),
                 i % 2 == 0,
@@ -212,17 +219,24 @@ class ParallelTrainingTests(unittest.TestCase):
         actions = np.concatenate([c.args[2] for c in replay.add.call_args_list])
         np.testing.assert_array_equal(actions, [0, 1, 2, 3, 4, 4])
         for call in replay.add.call_args_list:
-            self.assertEqual(call.args[0].shape, (2, 317))
-            self.assertEqual(call.args[1].shape, (2, 317))
+            self.assertEqual(call.args[0].shape, (2, rl.OBSERVATION_DIM))
+            self.assertEqual(call.args[1].shape, (2, rl.OBSERVATION_DIM))
             self.assertEqual(len(call.args[5]), 2)
 
     def test_single_worker_replay_needs_no_padding(self):
         replay = mock.Mock()
-        transition = (np.zeros(317), np.ones(317), 1, 2.0, False, {})
+        transition = (
+            np.zeros(rl.OBSERVATION_DIM),
+            np.ones(rl.OBSERVATION_DIM),
+            1,
+            2.0,
+            False,
+            {},
+        )
         self.assertEqual(
             rl.add_grid_replay(replay, [(0, {}, [transition])], workers=1), 0
         )
-        self.assertEqual(replay.add.call_args.args[0].shape, (1, 317))
+        self.assertEqual(replay.add.call_args.args[0].shape, (1, rl.OBSERVATION_DIM))
         self.assertEqual(replay.add.call_args.args[3][0], 2.0)
 
 

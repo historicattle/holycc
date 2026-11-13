@@ -71,11 +71,13 @@ class FakeBackend:
         self.fingerprint = {"fake": True}
         self.stats = {}
         self.core = rl.CORE
+        self.seed_level = 2
 
     def release(self):
         pass
 
-    def initial_ir(self, program, dataset, level=2):
+    def initial_ir(self, program, dataset, level=None):
+        level = self.seed_level if level is None else level
         self.initial_calls.append((program.name, dataset, level))
         path = self.directory / f"{program.name}-{dataset}-O{level}.ll"
         path.write_text(IR)

@@ -96,7 +96,7 @@ class RestoredFeatures(unittest.TestCase):
             contextlib.redirect_stderr(io.StringIO()),
         ):
             rl.train(args)
-        self.assertEqual(model.replay_buffer.add.call_count, 2 * 5 * 17)
+        self.assertEqual(model.replay_buffer.add.call_count, 2 * len(rl.DATASETS) * 17)
         self.assertEqual(dqn.call_args.kwargs["gamma"], 1.0)
         env = dqn.call_args.args[1]
         self.assertEqual(set(env.programs), {"2mm", "atax"})
@@ -108,10 +108,10 @@ class RestoredFeatures(unittest.TestCase):
             for call in model.replay_buffer.add.call_args_list
             if not call.args[4][0]
         ]
-        self.assertEqual(len(nonterminal), 2 * 5 * 16)
+        self.assertEqual(len(nonterminal), 2 * len(rl.DATASETS) * 16)
         model.learn.assert_called_once_with(total_timesteps=1)
         manifest = json.loads((args.out / "manifest.json").read_text())
-        self.assertEqual(manifest["prefill_transitions"], 170)
+        self.assertEqual(manifest["prefill_transitions"], 2 * len(rl.DATASETS) * 17)
         self.assertEqual(manifest["settings"]["max_steps"], 3)
         self.assertEqual(manifest["heldout_programs"], sorted(rl.HOLDOUT))
 
@@ -347,7 +347,7 @@ class AllRecipes(unittest.TestCase):
             self.assertTrue(model.policy.optimizer.defaults["fused"])
             cpu_model = rl.dqn_class().load(args.out / "model.zip", device="cpu")
             action, _ = cpu_model.predict(
-                np.zeros(317, dtype=np.float32), deterministic=True
+                np.zeros(rl.OBSERVATION_DIM, dtype=np.float32), deterministic=True
             )
             self.assertTrue(0 <= int(action) <= len(rl.RECIPES))
 
