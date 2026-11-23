@@ -23,7 +23,7 @@ SMALL, MEDIUM and LARGE: 108 cases. `gemm`, `3mm` and `floyd-warshall` are held
 out at every size, including normalization and first-action profiling. Copies
 of the corpus and `Nussinov.orig.c` do not count as extra programs.
 
-The 316-input state combines opcode/vector histograms, structural statistics,
+The 322-input state combines opcode/vector histograms, structural statistics,
 opcode bigrams, recipe counts, four size indicators and objective/progress context.
 Normalization uses seed-level and O3 IR from training kernels only.
 
@@ -42,7 +42,7 @@ than inventing a successful transition.
 
 ## Training without redundant profiling
 
-The first-action grid measures STOP and all 16 recipes for every case: 1,836
+The first-action grid measures STOP and all 22 recipes for every case: 2,484
 unique transitions. Each case shares its freshly measured starting state;
 its action measurements and compilation are fresh. Five recorded runs follow
 one warmup for each executable.
@@ -59,7 +59,7 @@ That mode uses fresh online interactions to explore ordered compositions;
 `gradient_steps=-1` preserves one update per collected transition after learning
 starts. One-step online collection also remains available explicitly.
 
-Both modes use a 256×256 MLP, learning rate `3e-4`, replay capacity 50,000,
+Both modes default to a 256×256 MLP, learning rate `3e-4`, replay capacity 50,000,
 batch 128, gamma 1, Huber loss and gradient clipping at 10. The learner uses CUDA,
 fused Adam and TF32-enabled matrix products. The initial grid is real program
 execution, not GPU work; its runtime still depends on the kernel/input size.
@@ -79,50 +79,54 @@ telemetry and per-action progress spam are omitted.
 
 ## O2-seeded and O0-seeded experiments
 
-The reference seed is Clang O2 IR. The O0 experiment emits unoptimized Clang IR,
+On branch `maxstep2`, training defaults to Clang O0 IR rather
+than the reference O2 seed. The O0 experiment emits unoptimized Clang IR,
 disables `optnone`, and removes frontend-generated `noinline` attributes so `opt`
 can actually transform it. No extra SSA/scalar cleanup pipeline is applied before
 the agent acts. Ordinary O0 baselines retain normal O0 attributes.
 
 O0's compact loops can expand substantially under LLVM's O3 unrolling. Its IR
 size bound is calibrated against same-input Clang O3 IR, used only as a bound:
-the agent still starts from O0. O2 uses an input-relative bound. Custom recipes
-retain the 3× limit; the standard LLVM O3 recipe allows 8× because its legitimate
-unrolling can exceed 3×. Seed level is recorded in the checkpoint manifest and reused for rollout,
+the agent still starts from O0. O2 uses an input-relative bound. All selectable
+recipes use the 3× limit. Seed level is recorded in the checkpoint manifest and reused for rollout,
 numerical checks and final binary construction.
 
 Starting from O0 exposes basic cleanup work that an O2 seed has already done.
 It may be slower and need different recipes; large gains can also saturate the
 clipped reward. It is not automatically better than starting at O2.
 
-The requested experiment order is:
+Run the fresh four-size experiment with:
 
-```python
-from pathlib import Path
-import rlmoe as r
-
-# Fresh-run setup; the live V2 checkpoint is retained, not retrained.
-experiments = (
-    ("v2", 2, ("MINI", "SMALL", "MEDIUM", "LARGE"), ("SMALL", "MEDIUM", "LARGE")),
-    ("v3", 0, ("SMALL", "MEDIUM"), ("SMALL", "MEDIUM")),
-)
-for version, seed, train_sizes, eval_sizes in experiments:
-    out = Path("/home/naren/dev/holycc/results") / version
-    r.train(r.training_args(out, seed_level=seed, datasets=list(train_sizes)))
-    r.evaluate(r.evaluation_args(out, datasets=eval_sizes))
+```sh
+PYTHONPATH=src uv run python -u scripts/benchmark_o0.py
 ```
 
-V3 starts after the current V2 evaluation attempt ends. V3 trains and evaluates
-only SMALL/MEDIUM: 54 training cases and six held-out evaluation cases. V2 remains
-unchanged. Action space, objective, network and learning budget stay the same,
-but the comparison now differs in training sizes as well as IR seed; it is not
-a seed-only ablation. Existing
-checkpoints and completed reports are not silently overwritten; previous runs
-with EXTRALARGE remain archived separately. Older 317-input checkpoints are not
-compatible with the new four-size schema. The saved four-size V2 model remains
-compatible with the narrowly reviewed O3-growth correction: its weights and
-original manifest are preserved, other provenance checks remain active, and the
-loader still checks all other checkpoint integrity fields.
+It trains on MINI/SMALL/MEDIUM/LARGE (108 training cases) and evaluates all
+four sizes on the three held-out kernels (12 cases), using the existing
+15-round concurrent evaluation and numerical checks. The action set uses only
+explicit pass lists; Clang O0–O3 remain benchmark baselines. The model uses two
+256-wide hidden layers. The two-step run pre-fills the first-action grid, then
+collects a pilot budget of 432 online transitions. At inference it can STOP or
+choose a second recipe using the transformed IR and measured intermediate state;
+this intermediate profiling adds selection cost not included in final kernel
+runtime. Use `--budget` to change the number of online transitions and `--out`
+to choose a fresh artifact directory instead of `results/o0-pass-order/2-step/`.
+
+The new recipes use ordering ideas from LLVM's
+[`PassBuilderPipelines.cpp`](https://github.com/llvm/llvm-project/blob/main/llvm/lib/Passes/PassBuilderPipelines.cpp),
+not its full pipeline. LLVM simplifies and hoists before rotation to reduce
+header duplication, and revisits LICM after rotation to exploit the new loop
+shape. It runs loop vectorization before more aggressive CFG cleanup and SLP;
+CFG cleanup can expose larger blocks for SLP. Late unrolling targets loop
+backedge overhead and instruction-level parallelism, and exposes redundancies
+for cleanup. These are stage dependencies and heuristics, not proof that O3
+has the best ordering for any particular kernel. The new actions isolate loop
+canonicalization, loop-to-SLP vectorization, and unrolling with cleanup so the
+policy can test these stages separately. The previous 16-recipe O0 run remains in `results/o0-mini-large/`.
+Older checkpoints cannot be loaded against the expanded action schema; their
+saved benchmark tables are retained. In the new output directories,
+`status.json` tracks progress and the background run redirects stdout to
+`tables.txt` and stderr to `run.log`. The runner refuses to overwrite a model.
 
 ## Measurement and evaluation
 

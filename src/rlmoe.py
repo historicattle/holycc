@@ -55,8 +55,8 @@ class Recipe:
 
 _UNROLL = "function(loop-simplify,lcssa,loop-unroll,instcombine,simplifycfg)"
 _VECTOR = "function(loop-simplify,lcssa,loop-vectorize,instcombine,simplifycfg)"
+_O0_CLEAN = "sroa,early-cse,instcombine,simplifycfg"
 RECIPES = (
-    Recipe("llvm-o3-pipeline", "default<O3>"),
     Recipe(
         "loop-interchange",
         "function(loop-simplify,lcssa,loop(loop-interchange),instcombine,simplifycfg)",
@@ -127,6 +127,40 @@ RECIPES = (
     Recipe(
         "aggressive-combine",
         "function(aggressive-instcombine,instcombine,jump-threading,simplifycfg)",
+    ),
+    Recipe("ssa-memory-cleanup", f"function({_O0_CLEAN},gvn,dse,adce,simplifycfg)"),
+    Recipe(
+        "ssa-loop-vectorize",
+        f"function({_O0_CLEAN},loop-simplify,lcssa,loop(loop-rotate,indvars),"
+        "loop-vectorize,instcombine,simplifycfg)",
+    ),
+    Recipe(
+        "ssa-loop-interchange",
+        f"function({_O0_CLEAN},loop-simplify,lcssa,loop(loop-rotate,indvars,loop-interchange),"
+        "instcombine,simplifycfg)",
+    ),
+    Recipe(
+        "ssa-loop-unroll4",
+        f"function({_O0_CLEAN},loop-simplify,lcssa,loop(loop-rotate,indvars),"
+        "loop-unroll,instcombine,simplifycfg)",
+        ("-unroll-max-count=4", "-unroll-full-max-count=4", "-unroll-allow-partial"),
+    ),
+    Recipe(
+        "ssa-loop-canonicalize",
+        f"function({_O0_CLEAN},loop-simplify,lcssa,"
+        "loop-mssa(loop-instsimplify,licm,loop-rotate,licm),"
+        "loop(indvars,loop-deletion),instcombine,simplifycfg)",
+    ),
+    Recipe(
+        "loop-then-slp-vectorize",
+        "function(loop-simplify,lcssa,loop-vectorize,simplifycfg,"
+        "slp-vectorizer,vector-combine,instcombine)",
+    ),
+    Recipe(
+        "unroll4-licm-cleanup",
+        "function(loop-simplify,lcssa,loop-unroll,"
+        "loop-mssa(licm),early-cse,instcombine,simplifycfg)",
+        ("-unroll-max-count=4", "-unroll-full-max-count=4", "-unroll-allow-partial"),
     ),
 )
 OPCODES = (
@@ -1173,7 +1207,7 @@ def training_args(results=None, **changes):
         "timeout": PROCESS_TIMEOUT,
         "device": "cuda",
         "learning_starts": 128,
-        "seed_level": 2,
+        "seed_level": 0,
         "offline_one_step": True,
         "worker_cores": TRAIN_CORES,
         "compile_jobs": 2,
@@ -1335,6 +1369,7 @@ def train(args=None):
             "requested_budget": args.timesteps,
             "budget_unit": "gradient_updates" if offline else "online_transitions",
             "training_mode": mode,
+            "net_arch": [256, 256],
             "prefill_transitions": len(programs)
             * len(settings.datasets)
             * (len(RECIPES) + 1)
