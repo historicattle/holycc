@@ -1,11 +1,4 @@
-# Introduction
-
-Various transformations are applied to the IR used by a compiler, and the order and selection of these transformations, called transformation passes, are pre defined according to the optimization level selected (O1, O2, O3) in the compiler binary itself. But this ordering and selection is not ideal for “any” source program presented.
-
-For this project we will use LLVM which is a compiler infrastructure. This provides us with a well established pipeline of a frontend, a pass manager, and a backend (which generates the asm which then gets fed to the assembler and linker and loader).
-We use a DQN to select useful LLVM transformations from an explicit program representation. The main objective is reduced runtime of the binary produced. Energy utilization is also a metric but it's optional.
-
-## 2. Architecture
+## Architecture
 
 We can divide the project into:
 (1) compiles a program and applies LLVM transformations to its IR.
@@ -15,13 +8,21 @@ We can divide the project into:
 Then compile a benchmark program (from polybench) into IR and extract features from it. These features describe the program to the DQN. During training, I compile and run the transformed programs so that the model can learn from their measured performance. After training, we use the model to select transformations for programs that were kept out of training, then check their outputs and measure their performance separately.
 At any point, the state describes the current IR, the transformations already applied, and the measurements taken so far. When the DQN chooses a recipe, the compiler applies it and the environment uses the new measurements to calculate a reward.
 
-## 3. Dataset
+## Dataset
 
-The dataset is from PolyBench/C. For inference, we use the 5 unseen programs at SMALL, MEDIUM, and LARGE each. This is like the test / train split. EXTRALARGE is excluded since it was very compute heavy and the process repeatedly errored out when i was trying to run it locally.
+The dataset is from PolyBench/C. Training defaults to MINI, SMALL, MEDIUM, and
+LARGE. Evaluation defaults to three held-out kernels, `gemm`, `3mm`, and
+`floyd-warshall`, at SMALL, MEDIUM, and LARGE, for nine cases total.
+EXTRALARGE is excluded from the default runs because long training and
+inference runs with that dataset errored out on my laptop.
 
-During inference, I run each program 6 times. First one is a warmup and then I take the median of the next 5 runs.
+For each case, evaluation runs two warmup rounds per participating core and
+records 15 timed rounds in total. Each round runs every variant once. The
+runtime reported for a case is the median of those 15 measurements. The
+table reports the geometric mean of those medians across the three kernels
+at each dataset size.
 
-## 4. IR Transformations
+## IR Transformations
 
 We first use Clang to generate IR for the selected program and input size. After the DQN selects a recipe, LLVM applies its passes (using llvm’s pass manager) and verifies IR. We disable further middle end optimization during this step. For comparison, the ordinary O0, O1, O2, and O3 versions each use their corresponding middle end and backend levels.
 The DQN can also choose STOP. This ends optimization and keeps the IR as it is. If STOP is chosen immediately, the binary is built from the starting IR using O3 code generation. This may differ from compiling the source directly at the same starting level. Similarly, applying LLVM's O3 passes to existing IR can produce a different result from compiling the source directly at O3.
@@ -55,14 +56,14 @@ The DQN has 23 choices/actions: 22 recipes and STOP. Each recipe is a fixed set 
 21. Loop then SLP vectorization
 22. Unroll and LICM cleanup
 
-## 5. Program Representation
+## Program Representation
 
 The IR is made into a feature vector. It has 288 values: 64 opcode counts, 64 counts for vector ops, 32 structural measurements, and 128 neighboring opcode pairs(bigram).
 We use Stable-Baselines3 (SB3) for DQN and connect it to our compiler environment. Actions apply 1 of those 22 LLVM recipes, and rewards are runtime improvements of the binary.
 
 During training, we run each executable once as a warmup and then record five runs. We use the median runtime and CPU time to describe its performance. For binary size, we measure the complete linked executable, including the harness and executable format overhead(i only used EF and not PE since i only use a linux machine).
 
-## 6. Limitations
+## Limitations
 
 By default, we choose one recipe, so the model does not learn how several transformations work together. Longer sequences require more compilation and execution(My local machine took 9 hours and errors out when I included the extralarge dataset, so I decided to exclude this and also to choose one one recipe instead of a sequence of recipes). Its choices are also limited by the fixed recipes and compact IR representation.
 
@@ -70,7 +71,7 @@ Short runtimes are difficult to measure accurately. The CPU time does not measur
 
 Also since this was supposed to be run only on my machine I made some assumptions like hardcoding some CPU specs to optimize it for my machine. This means that the results may differ if the same is ran on another PC, but it doesnt mean that my results were in any way altered or interfered with.
 
-## 7. Result
+## Result (tested only locally):
 
 ### SMALL
 

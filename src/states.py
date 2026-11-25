@@ -114,6 +114,8 @@ FEATURE_DIM = 2 * len(OPCODES) + len(STRUCTURAL) + 128
 _LABEL = re.compile(r'^([\w.$-]+|"[^"]+"):\s*(?:;.*)?$')
 _VECTOR_TYPE = re.compile(r"<\s*(\d+)\s+x\s+")
 _INTEGER = re.compile(r"(?<![\w.%!])[-+]?\d+(?![\w.])")
+_SUCCESSOR = re.compile(r'label\s+%([\w.$-]+|"[^"]+")')
+_SWITCH_TOKEN = re.compile(r'"[^"]*"|;.*|\[|\]')
 
 
 def extract_ir_features(text: str) -> np.ndarray:
@@ -122,6 +124,7 @@ def extract_ir_features(text: str) -> np.ndarray:
     s = dict.fromkeys(STRUCTURAL, 0.0)
     inside, previous, block_size = False, None, 0
     order, edges, current = {}, [], "entry"
+    switch_cases = False
     for raw in text.splitlines():
         line = raw.strip()
         if line.startswith("declare "):
@@ -131,16 +134,27 @@ def extract_ir_features(text: str) -> np.ndarray:
             inside, previous, block_size = True, None, 0
             s["functions"] += 1
             order, edges, current = {}, [], "entry"
+            switch_cases = False
             continue
         if not inside:
             s["globals"] += line.startswith("@")
             continue
         if line == "}":
             s["block_max"] = max(s["block_max"], block_size)
+            s["edges"] += len(edges)
             s["backedges"] += sum(
                 t in order and order[t] <= order.get(b, 0) for b, t in edges
             )
             inside = False
+            continue
+        if switch_cases:
+            tokens = _SWITCH_TOKEN.findall(line)
+            switch_cases = "]" not in tokens
+            if tokens and tokens[-1].startswith(";"):
+                line = line[: -len(tokens[-1])]
+            edges.extend(
+                (current, target.strip('"')) for target in _SUCCESSOR.findall(line)
+            )
             continue
         label = _LABEL.match(line)
         if label:
@@ -220,9 +234,16 @@ def extract_ir_features(text: str) -> np.ndarray:
             s["intrinsics"] += "@llvm." in instruction
             s["external_calls"] += "@llvm." not in instruction
         if opcode in ("br", "switch", "indirectbr", "invoke", "callbr"):
-            targets = re.findall(r'label\s+%([\w.$-]+|"[^"]+")', instruction)
-            s["edges"] += len(targets)
-            edges.extend((current, target.strip('"')) for target in targets)
+            successor_text = instruction
+            if opcode == "switch":
+                tokens = _SWITCH_TOKEN.findall(instruction)
+                switch_cases = "[" in tokens and "]" not in tokens
+                if tokens and tokens[-1].startswith(";"):
+                    successor_text = instruction[: -len(tokens[-1])]
+            edges.extend(
+                (current, target.strip('"'))
+                for target in _SUCCESSOR.findall(successor_text)
+            )
         if opcode in ("load", "store", "alloca"):
             bits = re.search(r"\b(?:i(\d+)|(double)|(float))\b", instruction)
             if bits:

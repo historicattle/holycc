@@ -1,17 +1,12 @@
 from __future__ import annotations
 
-import os
-
-os.environ["OMP_NUM_THREADS"] = "1"
-os.environ["MKL_NUM_THREADS"] = "1"
-os.environ["OPENBLAS_NUM_THREADS"] = "1"
-
 import argparse
 import copy
 import hashlib
 import itertools
 import json
 import math
+import os
 import random
 import re
 import shlex
@@ -29,16 +24,16 @@ from functools import partial
 from pathlib import Path
 from typing import TypedDict
 
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+
 import gymnasium as gym
 import numpy as np
 from gymnasium import spaces
 
 from recipes import RECIPES
-from recipes import Recipe as Recipe
 from states import FEATURE_DIM, OPCODES, State, path_features
-from states import OPCODE_INDEX as OPCODE_INDEX
-from states import STRUCTURAL as STRUCTURAL
-from states import extract_ir_features as extract_ir_features
 
 FLAGS = (
     "--no-default-config",
