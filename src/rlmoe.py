@@ -15,6 +15,7 @@ import math
 import random
 import re
 import shlex
+import shutil
 import signal
 import statistics
 import subprocess
@@ -42,6 +43,10 @@ FLAGS = (
 )
 SEED, UPDATES = 7, 20_000
 PROCESS_TIMEOUT = 3600
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+POLYBENCH_ROOT = PROJECT_ROOT / "test/medium/polybench/polybench-c-4.2.1-beta"
+POLYBENCH_UTILITIES = POLYBENCH_ROOT / "utilities"
+RESULTS_ROOT = PROJECT_ROOT / "results"
 
 
 def cpu_groups(allowed):
@@ -422,13 +427,7 @@ def extract_ir_features(text: str) -> np.ndarray:
 
 
 def corpus() -> list[Path]:
-    return sorted(
-        p
-        for p in Path(
-            "/home/naren/dev/holycc/test/medium/polybench/polybench-c-4.2.1-beta"
-        ).rglob("*.c")
-        if p.stem == p.parent.name
-    )
+    return sorted(p for p in POLYBENCH_ROOT.rglob("*.c") if p.stem == p.parent.name)
 
 
 def _patched_harness(source: str) -> str:
@@ -587,16 +586,7 @@ def json_dump(path, value):
 
 
 def discover_programs():
-    return {
-        p.stem: Program(
-            p.stem,
-            p,
-            Path(
-                "/home/naren/dev/holycc/test/medium/polybench/polybench-c-4.2.1-beta/utilities"
-            ),
-        )
-        for p in corpus()
-    }
+    return {p.stem: Program(p.stem, p, POLYBENCH_UTILITIES) for p in corpus()}
 
 
 class Backend:
@@ -612,25 +602,27 @@ class Backend:
         self._env = dict(os.environ, LC_ALL="C")
         self._counter = itertools.count()
         self._inputs = {}
+        self.tools = {}
+        for name in ("clang", "opt"):
+            path = shutil.which(f"{name}-23") or shutil.which(name)
+            if path is None:
+                raise BuildError(f"{name} was not found on PATH")
+            self.tools[name] = Path(path).absolute()
         self.fingerprint = {
             "schema": SCHEMA,
             "source": _file_digest(Path(__file__)),
             "native_flags": _NATIVE_FLAGS,
-            "tools": {
-                name: _file_digest(Path("/usr/bin") / name) for name in ("clang", "opt")
-            },
+            "tools": {name: _file_digest(path) for name, path in self.tools.items()},
             "core": self.core,
             "energy_unit": "CPU seconds (user + system), not joules",
         }
         harness_c = self.work / "polybench.c"
         self.harness = self.work / "polybench.o"
-        utilities = Path(
-            "/home/naren/dev/holycc/test/medium/polybench/polybench-c-4.2.1-beta/utilities"
-        )
+        utilities = POLYBENCH_UTILITIES
         harness_c.write_text(_patched_harness((utilities / "polybench.c").read_text()))
         self._compile(
             [
-                "/usr/bin/clang",
+                self.tools["clang"],
                 *FLAGS,
                 "-O2",
                 "-DPOLYBENCH_TIME",
@@ -702,7 +694,7 @@ class Backend:
     def _compile(self, args):
         if self.compile_cores:
             args = [
-                "/usr/bin/taskset",
+                "taskset",
                 "-c",
                 ",".join(map(str, self.compile_cores)),
                 *args,
@@ -724,7 +716,7 @@ class Backend:
         path = self._path(".ll")
         self._compile(
             [
-                "/usr/bin/clang",
+                self.tools["clang"],
                 *FLAGS,
                 f"-O{level}",
                 *(["-Xclang", "-disable-O0-optnone"] if seed and level == 0 else []),
@@ -759,7 +751,7 @@ class Backend:
         path = self._path(".ll")
         self._compile(
             [
-                "/usr/bin/opt",
+                self.tools["opt"],
                 "-S",
                 "-mcpu=raptorlake",
                 "-verify-each",
@@ -788,7 +780,7 @@ class Backend:
         obj, binary = self._path(".o"), self._path("")
         self._compile(
             [
-                "/usr/bin/clang",
+                self.tools["clang"],
                 *FLAGS,
                 f"-O{3 if supplied else level}",
                 "-Xclang",
@@ -800,14 +792,12 @@ class Backend:
             ]
         )
         self._compile(
-            ["/usr/bin/clang", *FLAGS, obj, self.harness, "-lm", "-o", binary]
+            [self.tools["clang"], *FLAGS, obj, self.harness, "-lm", "-o", binary]
         )
         return binary
 
     def _execute(self, binary):
-        return self._run(
-            ["/usr/bin/taskset", "-c", self.core, binary], MeasurementError
-        )
+        return self._run(["taskset", "-c", self.core, binary], MeasurementError)
 
     def measure(self, binary, runs=5, warmups=1):
         if type(runs) is not int or runs < 1 or type(warmups) is not int or warmups < 0:
@@ -1170,10 +1160,7 @@ def corpus_fingerprint(programs):
         )
     }
     return digest(
-        {
-            str(p.relative_to(Path("/home/naren/dev/holycc"))): _file_digest(p)
-            for p in sorted(files)
-        }
+        {str(p.relative_to(PROJECT_ROOT)): _file_digest(p) for p in sorted(files)}
     )
 
 
@@ -1229,9 +1216,7 @@ def training_args(results=None, **changes):
         "compile_cores", changes.pop("compile_cores", compile_cores), allowed
     )
     values = {
-        "out": Path(results)
-        if results is not None
-        else Path("/home/naren/dev/holycc/results"),
+        "out": Path(results) if results is not None else RESULTS_ROOT,
         "datasets": ["MINI", "SMALL", "MEDIUM", "LARGE"],
         "max_steps": 1,
         "runs": 5,
@@ -1269,9 +1254,7 @@ def evaluation_args(results=None, datasets=("SMALL", "MEDIUM", "LARGE"), **chang
         if core is None or len(eval_cores) == 1
         else validate_cores("core", (core,), allowed)[0]
     )
-    results = (
-        Path(results) if results is not None else Path("/home/naren/dev/holycc/results")
-    )
+    results = Path(results) if results is not None else RESULTS_ROOT
     values = {
         "model": results / "model.zip",
         "out": results / "evaluation.json",
@@ -1865,11 +1848,7 @@ def main(argv=None):
     args = parser().parse_args(argv)
     try:
         if args.command == "corpus":
-            print(
-                Path(
-                    "/home/naren/dev/holycc/test/medium/polybench/polybench-c-4.2.1-beta"
-                )
-            )
+            print(POLYBENCH_ROOT)
             print("\n".join(p.stem for p in corpus()))
         elif args.command == "actions":
             print(" 0  STOP (seed IR, O3 codegen)")
