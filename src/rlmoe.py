@@ -54,6 +54,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 POLYBENCH_ROOT = PROJECT_ROOT / "test/medium/polybench/polybench-c-4.2.1-beta"
 POLYBENCH_UTILITIES = POLYBENCH_ROOT / "utilities"
 RESULTS_ROOT = PROJECT_ROOT / "results"
+TIMER_SOURCE = Path(__file__).with_name("timer.c")
 
 
 def cpu_groups(allowed):
@@ -87,52 +88,6 @@ OBSERVATION_DIM = FEATURE_DIM + len(RECIPES) + 4 + 8
 
 def corpus() -> list[Path]:
     return sorted(p for p in POLYBENCH_ROOT.rglob("*.c") if p.stem == p.parent.name)
-
-
-def _patched_harness(source: str) -> str:
-    replacements = {
-        r"static\s*\ndouble rtclock\(\)\s*\n\{.*?^\}": r"""static double holycc_cpu_start, holycc_cpu_end;
-static double holycc_cpu_now(void)
-{
-  struct rusage usage;
-  if (getrusage(RUSAGE_SELF, &usage) != 0) {
-    perror("getrusage"); exit(1);
-  }
-  return usage.ru_utime.tv_sec + usage.ru_utime.tv_usec * 1.0e-6
-       + usage.ru_stime.tv_sec + usage.ru_stime.tv_usec * 1.0e-6;
-}
-static double rtclock(void)
-{
-  struct timespec tp;
-  if (clock_gettime(CLOCK_MONOTONIC_RAW, &tp) != 0) {
-    perror("clock_gettime"); exit(1);
-  }
-  return tp.tv_sec + tp.tv_nsec * 1.0e-9;
-}""",
-        r"^void polybench_timer_start\(\)\s*\n\{.*?^\}": """void polybench_timer_start(void)
-{
-  polybench_prepare_instruments();
-  holycc_cpu_start = holycc_cpu_now();
-  polybench_t_start = rtclock();
-}""",
-        r"^void polybench_timer_stop\(\)\s*\n\{.*?^\}": """void polybench_timer_stop(void)
-{
-  polybench_t_end = rtclock();
-  holycc_cpu_end = holycc_cpu_now();
-}""",
-        r"^void polybench_timer_print\(\)\s*\n\{.*?^\}": r"""void polybench_timer_print(void)
-{
-  printf("%.9f\n", polybench_t_end - polybench_t_start);
-  fprintf(stderr, "HOLYCC_CPU_SECONDS=%.9f\n", holycc_cpu_end - holycc_cpu_start);
-}""",
-    }
-    for pattern, replacement in replacements.items():
-        source, count = re.subn(
-            pattern, lambda match: replacement, source, flags=re.MULTILINE | re.DOTALL
-        )
-        if count != 1:
-            raise BuildError(f"unsupported PolyBench harness: {pattern}")
-    return source
 
 
 def _parse_dump(stderr: str) -> dict[str, list[str]]:
@@ -271,8 +226,13 @@ class Backend:
             "schema": SCHEMA,
             "source": digest(
                 [
-                    _file_digest(Path(__file__).with_name(name))
-                    for name in ("rlmoe.py", "recipes.py", "states.py")
+                    _file_digest(path)
+                    for path in (
+                        Path(__file__),
+                        Path(__file__).with_name("recipes.py"),
+                        Path(__file__).with_name("states.py"),
+                        TIMER_SOURCE,
+                    )
                 ]
             ),
             "native_flags": _NATIVE_FLAGS,
@@ -280,24 +240,29 @@ class Backend:
             "core": self.core,
             "energy_unit": "CPU seconds (user + system), not joules",
         }
-        harness_c = self.work / "polybench.c"
         self.harness = self.work / "polybench.o"
-        utilities = POLYBENCH_UTILITIES
-        harness_c.write_text(_patched_harness((utilities / "polybench.c").read_text()))
+        self.timer = self.work / "timer.o"
+        compile_harness = [
+            self.tools["clang"],
+            *FLAGS,
+            "-O2",
+            "-DPOLYBENCH_TIME",
+            "-I",
+            POLYBENCH_UTILITIES,
+            "-c",
+        ]
         self._compile(
             [
-                self.tools["clang"],
-                *FLAGS,
-                "-O2",
-                "-DPOLYBENCH_TIME",
-                "-I",
-                utilities,
-                "-c",
-                harness_c,
+                *compile_harness,
+                "-Dpolybench_timer_start=polybench_stock_timer_start",
+                "-Dpolybench_timer_stop=polybench_stock_timer_stop",
+                "-Dpolybench_timer_print=polybench_stock_timer_print",
+                POLYBENCH_UTILITIES / "polybench.c",
                 "-o",
                 self.harness,
             ]
         )
+        self._compile([*compile_harness, TIMER_SOURCE, "-o", self.timer])
 
     def _run(
         self, args: Sequence[str | int | os.PathLike[str]], error: type[RuntimeError]
@@ -370,7 +335,7 @@ class Backend:
 
     def release(self):
         for path in self.work.iterdir():
-            if path.name not in ("polybench.c", "polybench.o"):
+            if path not in (self.harness, self.timer):
                 path.unlink()
         self._inputs.clear()
 
@@ -456,7 +421,16 @@ class Backend:
             ]
         )
         self._compile(
-            [self.tools["clang"], *FLAGS, obj, self.harness, "-lm", "-o", binary]
+            [
+                self.tools["clang"],
+                *FLAGS,
+                obj,
+                self.harness,
+                self.timer,
+                "-lm",
+                "-o",
+                binary,
+            ]
         )
         return binary
 
