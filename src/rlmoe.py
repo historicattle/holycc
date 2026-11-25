@@ -40,10 +40,34 @@ FLAGS = (
     "-ffp-contract=on",
     "-fno-lto",
 )
-SEED, CORE, UPDATES = 7, 4, 20_000
+SEED, UPDATES = 7, 20_000
 PROCESS_TIMEOUT = 3600
-TRAIN_CORES = (2, 4, 6, 8)
-COMPILE_CORES = (0, 1, 10, 11, 12, 13, 14, 15)
+
+
+def cpu_groups(allowed):
+    groups = {}
+    for cpu in allowed:
+        topology = Path(
+            f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
+        )
+        try:
+            siblings = topology.read_text().strip()
+        except OSError:
+            siblings = str(cpu)
+        groups.setdefault(siblings, []).append(cpu)
+    return tuple(groups.values())
+
+
+def benchmark_cores(allowed, groups):
+    count = max(1, min(4, len(allowed) // 3))
+    return tuple(group[0] for group in groups[:count])
+
+
+def validate_cores(name, cores, allowed):
+    cores = tuple(cores)
+    if not cores or len(cores) != len(set(cores)) or not set(cores) <= set(allowed):
+        raise ValueError(f"{name} must contain distinct allowed CPU IDs: {allowed}")
+    return cores
 
 
 @dataclass(frozen=True)
@@ -535,9 +559,6 @@ _NATIVE_FLAGS = FLAGS[1:]
 _RTOL, _ATOL = 1e-5, 1e-2
 SCHEMA = "holycc-sequential-dqn-v4"
 IR_GROWTH_LIMITS = {"default<O3>": 8, "other": 3}
-CHECKPOINT_SOURCE_COMPATIBILITY = {
-    "b0ec30a39e52aaa0f5a5c8a9ae068d3ce8a7548f68d1f966fc95e9c11e9d3a1d",
-}
 
 
 def digest(value):
@@ -580,11 +601,12 @@ def discover_programs():
 
 class Backend:
     def __init__(
-        self, work, core=CORE, timeout=PROCESS_TIMEOUT, compile_cores=None, seed_level=2
+        self, work, core=None, timeout=PROCESS_TIMEOUT, compile_cores=None, seed_level=2
     ):
         self.work = Path(work)
         self.work.mkdir(parents=True, exist_ok=True)
-        self.core, self.timeout = core, timeout
+        self.core = min(os.sched_getaffinity(0)) if core is None else core
+        self.timeout = timeout
         self.seed_level = seed_level
         self.compile_cores = compile_cores
         self._env = dict(os.environ, LC_ALL="C")
@@ -597,7 +619,7 @@ class Backend:
             "tools": {
                 name: _file_digest(Path("/usr/bin") / name) for name in ("clang", "opt")
             },
-            "core": core,
+            "core": self.core,
             "energy_unit": "CPU seconds (user + system), not joules",
         }
         harness_c = self.work / "polybench.c"
@@ -1189,6 +1211,23 @@ def fit_replay(model, updates, batch_size=128, target_interval=250):
 
 
 def training_args(results=None, **changes):
+    allowed = tuple(sorted(os.sched_getaffinity(0)))
+    groups = cpu_groups(allowed)
+    worker_cores = validate_cores(
+        "worker_cores",
+        changes.pop("worker_cores", benchmark_cores(allowed, groups)),
+        allowed,
+    )
+    workers = set(worker_cores)
+    reserved = {cpu for group in groups if workers.intersection(group) for cpu in group}
+    compile_cores = (
+        tuple(cpu for cpu in allowed if cpu not in reserved)
+        or tuple(cpu for cpu in allowed if cpu not in workers)
+        or allowed
+    )
+    compile_cores = validate_cores(
+        "compile_cores", changes.pop("compile_cores", compile_cores), allowed
+    )
     values = {
         "out": Path(results)
         if results is not None
@@ -1203,20 +1242,33 @@ def training_args(results=None, **changes):
         "energy_target": 1.0,
         "timesteps": UPDATES,
         "prefill": True,
-        "core": CORE,
+        "core": worker_cores[0],
         "timeout": PROCESS_TIMEOUT,
         "device": "cuda",
         "learning_starts": 128,
         "seed_level": 0,
         "offline_one_step": True,
-        "worker_cores": TRAIN_CORES,
+        "worker_cores": worker_cores,
         "compile_jobs": 2,
-        "compile_cores": COMPILE_CORES,
+        "compile_cores": compile_cores,
     }
     return argparse.Namespace(**(values | changes))
 
 
 def evaluation_args(results=None, datasets=("SMALL", "MEDIUM", "LARGE"), **changes):
+    allowed = tuple(sorted(os.sched_getaffinity(0)))
+    default_cores = benchmark_cores(allowed, cpu_groups(allowed))
+    core = changes.pop("core", None)
+    if core is not None and len(default_cores) == 1:
+        default_cores = (core,)
+    eval_cores = validate_cores(
+        "eval_cores", changes.pop("eval_cores", default_cores), allowed
+    )
+    core = (
+        eval_cores[0]
+        if core is None or len(eval_cores) == 1
+        else validate_cores("core", (core,), allowed)[0]
+    )
     results = (
         Path(results) if results is not None else Path("/home/naren/dev/holycc/results")
     )
@@ -1231,10 +1283,10 @@ def evaluation_args(results=None, datasets=("SMALL", "MEDIUM", "LARGE"), **chang
         "seed": SEED,
         "resume": False,
         "search_budget": 0,
-        "eval_cores": TRAIN_CORES,
+        "eval_cores": eval_cores,
         "tune_repeats": 5,
         "min_gain": 0.02,
-        "core": CORE,
+        "core": core,
         "timeout": PROCESS_TIMEOUT,
     }
     return argparse.Namespace(**(values | changes))
@@ -1260,27 +1312,28 @@ def train(args=None):
         seed_level=args.seed_level,
     )
     workers = len(args.worker_cores)
+    compile_jobs = min(args.compile_jobs, max(1, len(args.compile_cores) // workers))
     with (
         tempfile.TemporaryDirectory(prefix="holycc-train-") as work,
         ExitStack() as stack,
     ):
         original_affinity = os.sched_getaffinity(0)
-        os.sched_setaffinity(0, args.compile_cores)
-        stack.callback(os.sched_setaffinity, 0, original_affinity)
         backend = Backend(
             Path(work) / "normalization",
             args.core,
             args.timeout,
-            compile_cores=args.compile_cores,
             seed_level=settings.seed_level,
         )
         mean, std = normalization(
             backend,
             programs,
             settings.datasets,
-            compile_jobs=workers * args.compile_jobs,
+            compile_jobs=len(original_affinity),
         )
         backend.release()
+        os.sched_setaffinity(0, args.compile_cores)
+        stack.callback(os.sched_setaffinity, 0, original_affinity)
+        backend.compile_cores = args.compile_cores
         if workers == 1:
             backend.core = args.worker_cores[0]
             env = RLMOEEnv(backend, programs, settings, mean, std)
@@ -1333,11 +1386,9 @@ def train(args=None):
         padding = 0
         if args.prefill:
             if workers == 1:
-                grid = env.first_action_grid(compile_jobs=args.compile_jobs)
+                grid = env.first_action_grid(compile_jobs=compile_jobs)
             else:
-                shards = env.env_method(
-                    "first_action_grid", compile_jobs=args.compile_jobs
-                )
+                shards = env.env_method("first_action_grid", compile_jobs=compile_jobs)
                 grid = [case for shard in shards for case in shard]
                 del shards
             padding = add_grid_replay(model.replay_buffer, grid, workers)
@@ -1378,7 +1429,7 @@ def train(args=None):
             "replay_padding": padding,
             "training_cores": list(args.worker_cores),
             "compile_cores": list(args.compile_cores),
-            "compile_jobs_per_worker": args.compile_jobs,
+            "compile_jobs_per_worker": compile_jobs,
             "gradient_steps": -1,
             "online_transitions": int(model.num_timesteps),
             "learning_updates": int(model._n_updates),
@@ -1393,11 +1444,11 @@ def train(args=None):
 
 def checkpoint_backend_compatible(saved, current):
     current = json.loads(json.dumps(current))
-    if saved == current:
-        return True
-    if saved.get("source") in CHECKPOINT_SOURCE_COMPATIBILITY and current.get("source"):
-        return (saved | {"source": current["source"]}) == current
-    return False
+    # The evaluation resume signature still uses the full timing configuration.
+    saved = saved.copy()
+    saved.pop("core", None)
+    current.pop("core", None)
+    return saved == current
 
 
 def load_agent(path, backend, programs):
@@ -1615,12 +1666,12 @@ def evaluate(args=None, datasets=("SMALL", "MEDIUM", "LARGE")):
             f"partial report exists: {partial}; use --resume through evaluation_args(resume=True)"
         )
     parallel = len(args.eval_cores) > 1
+    available_cpus = len(os.sched_getaffinity(0))
     with tempfile.TemporaryDirectory(prefix="holycc-eval-") as work:
         backend = Backend(
             Path(work),
-            args.core,
+            args.core if parallel else args.eval_cores[0],
             args.timeout,
-            compile_cores=COMPILE_CORES if parallel else None,
         )
         programs = discover_programs()
         model, manifest, settings, mean, std = load_agent(args.model, backend, programs)
@@ -1716,7 +1767,7 @@ def evaluate(args=None, datasets=("SMALL", "MEDIUM", "LARGE")):
 
                 names = list(_VARIANTS)
                 with ThreadPoolExecutor(
-                    max_workers=len(args.eval_cores) if parallel else 1
+                    max_workers=min(len(names), available_cpus)
                 ) as pool:
                     binaries = dict(zip(names, pool.map(build_variant, names)))
 
