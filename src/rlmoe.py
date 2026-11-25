@@ -21,17 +21,24 @@ import statistics
 import subprocess
 import sys
 import tempfile
-import zlib
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
+from typing import TypedDict
 
 import gymnasium as gym
 import numpy as np
 from gymnasium import spaces
+
+from recipes import RECIPES
+from recipes import Recipe as Recipe
+from states import FEATURE_DIM, OPCODES, State, path_features
+from states import OPCODE_INDEX as OPCODE_INDEX
+from states import STRUCTURAL as STRUCTURAL
+from states import extract_ir_features as extract_ir_features
 
 FLAGS = (
     "--no-default-config",
@@ -75,355 +82,7 @@ def validate_cores(name, cores, allowed):
     return cores
 
 
-@dataclass(frozen=True)
-class Recipe:
-    name: str
-    pipeline: str
-    flags: tuple[str, ...] = ()
-
-
-_UNROLL = "function(loop-simplify,lcssa,loop-unroll,instcombine,simplifycfg)"
-_VECTOR = "function(loop-simplify,lcssa,loop-vectorize,instcombine,simplifycfg)"
-_O0_CLEAN = "sroa,early-cse,instcombine,simplifycfg"
-RECIPES = (
-    Recipe(
-        "loop-interchange",
-        "function(loop-simplify,lcssa,loop(loop-interchange),instcombine,simplifycfg)",
-        ("-enable-loopinterchange",),
-    ),
-    Recipe(
-        "unroll-max4",
-        _UNROLL,
-        (
-            "-unroll-max-count=4",
-            "-unroll-full-max-count=4",
-            "-unroll-allow-partial",
-            "-unroll-runtime",
-        ),
-    ),
-    Recipe(
-        "unroll-max8",
-        _UNROLL,
-        (
-            "-unroll-max-count=8",
-            "-unroll-full-max-count=8",
-            "-unroll-allow-partial",
-            "-unroll-runtime",
-        ),
-    ),
-    Recipe(
-        "vector-width4-interleave1",
-        _VECTOR,
-        ("-force-vector-width=4", "-force-vector-interleave=1"),
-    ),
-    Recipe(
-        "vector-width4-interleave2",
-        _VECTOR,
-        ("-force-vector-width=4", "-force-vector-interleave=2"),
-    ),
-    Recipe(
-        "vector-width8-interleave1",
-        _VECTOR,
-        ("-force-vector-width=8", "-force-vector-interleave=1"),
-    ),
-    Recipe(
-        "vector-width8-interleave2",
-        _VECTOR,
-        ("-force-vector-width=8", "-force-vector-interleave=2"),
-    ),
-    Recipe(
-        "slp-vectorize",
-        "function(slp-vectorizer,vector-combine,instcombine,simplifycfg)",
-    ),
-    Recipe(
-        "unroll-and-jam-2",
-        "function(loop-simplify,lcssa,loop(loop-unroll-and-jam),instcombine,simplifycfg)",
-        ("-enable-unroll-and-jam", "-unroll-and-jam-count=2"),
-    ),
-    Recipe(
-        "distribute-vectorize",
-        "function(loop-simplify,lcssa,loop-distribute,loop-vectorize,instcombine,simplifycfg)",
-        ("-enable-loop-distribute",),
-    ),
-    Recipe(
-        "licm", "function(loop-simplify,lcssa,loop-mssa(licm),instcombine,simplifycfg)"
-    ),
-    Recipe(
-        "gvn-hoist-sink", "function(gvn-hoist,gvn-sink,gvn,instcombine,simplifycfg)"
-    ),
-    Recipe("newgvn-cleanup", "function(newgvn,instcombine,adce,simplifycfg)"),
-    Recipe("scalar-cleanup", "function(sroa,instcombine,sccp,adce,simplifycfg)"),
-    Recipe(
-        "aggressive-combine",
-        "function(aggressive-instcombine,instcombine,jump-threading,simplifycfg)",
-    ),
-    Recipe("ssa-memory-cleanup", f"function({_O0_CLEAN},gvn,dse,adce,simplifycfg)"),
-    Recipe(
-        "ssa-loop-vectorize",
-        f"function({_O0_CLEAN},loop-simplify,lcssa,loop(loop-rotate,indvars),"
-        "loop-vectorize,instcombine,simplifycfg)",
-    ),
-    Recipe(
-        "ssa-loop-interchange",
-        f"function({_O0_CLEAN},loop-simplify,lcssa,loop(loop-rotate,indvars,loop-interchange),"
-        "instcombine,simplifycfg)",
-    ),
-    Recipe(
-        "ssa-loop-unroll4",
-        f"function({_O0_CLEAN},loop-simplify,lcssa,loop(loop-rotate,indvars),"
-        "loop-unroll,instcombine,simplifycfg)",
-        ("-unroll-max-count=4", "-unroll-full-max-count=4", "-unroll-allow-partial"),
-    ),
-    Recipe(
-        "ssa-loop-canonicalize",
-        f"function({_O0_CLEAN},loop-simplify,lcssa,"
-        "loop-mssa(loop-instsimplify,licm,loop-rotate,licm),"
-        "loop(indvars,loop-deletion),instcombine,simplifycfg)",
-    ),
-    Recipe(
-        "loop-then-slp-vectorize",
-        "function(loop-simplify,lcssa,loop-vectorize,simplifycfg,"
-        "slp-vectorizer,vector-combine,instcombine)",
-    ),
-    Recipe(
-        "unroll4-licm-cleanup",
-        "function(loop-simplify,lcssa,loop-unroll,"
-        "loop-mssa(licm),early-cse,instcombine,simplifycfg)",
-        ("-unroll-max-count=4", "-unroll-full-max-count=4", "-unroll-allow-partial"),
-    ),
-)
-OPCODES = (
-    "add",
-    "addrspacecast",
-    "alloca",
-    "and",
-    "ashr",
-    "atomicrmw",
-    "bitcast",
-    "br",
-    "call",
-    "callbr",
-    "catchpad",
-    "catchret",
-    "catchswitch",
-    "cmpxchg",
-    "extractelement",
-    "extractvalue",
-    "fadd",
-    "fcmp",
-    "fdiv",
-    "fence",
-    "fmul",
-    "fneg",
-    "fpext",
-    "fptosi",
-    "fptoui",
-    "fptrunc",
-    "frem",
-    "fsub",
-    "getelementptr",
-    "icmp",
-    "indirectbr",
-    "insertelement",
-    "insertvalue",
-    "inttoptr",
-    "invoke",
-    "landingpad",
-    "load",
-    "lshr",
-    "mul",
-    "or",
-    "phi",
-    "ptrtoint",
-    "resume",
-    "ret",
-    "sdiv",
-    "select",
-    "sext",
-    "shl",
-    "shufflevector",
-    "srem",
-    "store",
-    "sub",
-    "switch",
-    "trunc",
-    "udiv",
-    "unreachable",
-    "urem",
-    "va_arg",
-    "xor",
-    "zext",
-    "freeze",
-    "sitofp",
-    "uitofp",
-    "other",
-)
-OPCODE_INDEX = {name: i for i, name in enumerate(OPCODES)}
-STRUCTURAL = [
-    "instructions",
-    "functions",
-    "declarations",
-    "blocks",
-    "edges",
-    "backedges",
-    "conditional_branches",
-    "returns",
-    "calls",
-    "intrinsics",
-    "phis",
-    "allocas",
-    "loads",
-    "stores",
-    "geps",
-    "floating",
-    "integer",
-    "comparisons",
-    "casts",
-    "vector_instructions",
-    "vector_lanes",
-    "loop_metadata",
-    "memory_bytes",
-    "constants",
-    "constant_sum",
-    "constant_max",
-    "block_max",
-    "globals",
-    "external_calls",
-    "selects",
-    "divisions",
-    "switches",
-]
-FEATURE_DIM = 2 * len(OPCODES) + len(STRUCTURAL) + 128
 OBSERVATION_DIM = FEATURE_DIM + len(RECIPES) + 4 + 8
-_LABEL = re.compile(r'^([\w.$-]+|"[^"]+"):\s*(?:;.*)?$')
-_VECTOR_TYPE = re.compile(r"<\s*(\d+)\s+x\s+")
-_INTEGER = re.compile(r"(?<![\w.%!])[-+]?\d+(?![\w.])")
-
-
-def extract_ir_features(text: str) -> np.ndarray:
-    hist = np.zeros((2, len(OPCODES)))
-    bigrams = np.zeros(128)
-    s = dict.fromkeys(STRUCTURAL, 0.0)
-    inside, previous, block_size = False, None, 0
-    order, edges, current = {}, [], "entry"
-    for raw in text.splitlines():
-        line = raw.strip()
-        if line.startswith("declare "):
-            s["declarations"] += 1
-            continue
-        if line.startswith("define "):
-            inside, previous, block_size = True, None, 0
-            s["functions"] += 1
-            order, edges, current = {}, [], "entry"
-            continue
-        if not inside:
-            s["globals"] += line.startswith("@")
-            continue
-        if line == "}":
-            s["block_max"] = max(s["block_max"], block_size)
-            s["backedges"] += sum(
-                t in order and order[t] <= order.get(b, 0) for b, t in edges
-            )
-            inside = False
-            continue
-        label = _LABEL.match(line)
-        if label:
-            s["block_max"] = max(s["block_max"], block_size)
-            current = label[1].strip('"')
-            order[current] = len(order)
-            s["blocks"] += 1
-            previous, block_size = None, 0
-            continue
-        if not line or line.startswith((";", "!", "]")):
-            continue
-        instruction = line.split(" = ", 1)[-1]
-        words = instruction.split()
-        opcode = words[1] if words[0] in ("tail", "musttail", "notail") else words[0]
-        if opcode not in OPCODE_INDEX:
-            continue
-        if not order:
-            order[current] = 0
-            s["blocks"] += 1
-        index = OPCODE_INDEX[opcode]
-        hist[0, index] += 1
-        lanes = [int(n) for n in _VECTOR_TYPE.findall(instruction)]
-        if lanes:
-            hist[1, index] += 1
-            s["vector_instructions"] += 1
-            s["vector_lanes"] += max(lanes)
-        if previous is not None:
-            bigrams[zlib.crc32(f"{previous}/{opcode}".encode()) % 128] += 1
-        previous = opcode
-        block_size += 1
-        s["instructions"] += 1
-        for key, condition in {
-            "conditional_branches": opcode == "br" and instruction.startswith("br i1 "),
-            "returns": opcode == "ret",
-            "phis": opcode == "phi",
-            "allocas": opcode == "alloca",
-            "loads": opcode == "load",
-            "stores": opcode == "store",
-            "geps": opcode == "getelementptr",
-            "floating": opcode.startswith("f") and opcode != "freeze",
-            "integer": opcode
-            in (
-                "add",
-                "sub",
-                "mul",
-                "sdiv",
-                "udiv",
-                "and",
-                "or",
-                "xor",
-                "shl",
-                "lshr",
-                "ashr",
-            ),
-            "comparisons": opcode in ("icmp", "fcmp"),
-            "casts": opcode
-            in (
-                "bitcast",
-                "sext",
-                "zext",
-                "trunc",
-                "fpext",
-                "fptrunc",
-                "sitofp",
-                "fptosi",
-                "ptrtoint",
-                "inttoptr",
-            ),
-            "selects": opcode == "select",
-            "divisions": opcode in ("sdiv", "udiv", "fdiv", "srem", "urem", "frem"),
-            "switches": opcode == "switch",
-            "loop_metadata": "!llvm.loop" in instruction,
-        }.items():
-            s[key] += condition
-        if opcode in ("call", "invoke", "callbr"):
-            s["calls"] += 1
-            s["intrinsics"] += "@llvm." in instruction
-            s["external_calls"] += "@llvm." not in instruction
-        if opcode in ("br", "switch", "indirectbr", "invoke", "callbr"):
-            targets = re.findall(r'label\s+%([\w.$-]+|"[^"]+")', instruction)
-            s["edges"] += len(targets)
-            edges.extend((current, target.strip('"')) for target in targets)
-        if opcode in ("load", "store", "alloca"):
-            bits = re.search(r"\b(?:i(\d+)|(double)|(float))\b", instruction)
-            if bits:
-                s["memory_bytes"] += (
-                    int(bits[1]) / 8 if bits[1] else (8 if bits[2] else 4)
-                )
-        constants = [
-            min(abs(int(n)), 1_000_000_000) for n in _INTEGER.findall(instruction)
-        ]
-        s["constants"] += len(constants)
-        s["constant_sum"] += sum(constants)
-        s["constant_max"] = max(s["constant_max"], max(constants, default=0))
-    values = np.log1p(np.concatenate((hist.ravel(), list(s.values()), bigrams))).astype(
-        np.float32
-    )
-    values.flags.writeable = False
-    return values
 
 
 def corpus() -> list[Path]:
@@ -610,7 +269,12 @@ class Backend:
             self.tools[name] = Path(path).absolute()
         self.fingerprint = {
             "schema": SCHEMA,
-            "source": _file_digest(Path(__file__)),
+            "source": digest(
+                [
+                    _file_digest(Path(__file__).with_name(name))
+                    for name in ("rlmoe.py", "recipes.py", "states.py")
+                ]
+            ),
             "native_flags": _NATIVE_FLAGS,
             "tools": {name: _file_digest(path) for name, path in self.tools.items()},
             "core": self.core,
@@ -636,7 +300,7 @@ class Backend:
         )
 
     def _run(
-        self, args: Sequence[str], error: type[RuntimeError]
+        self, args: Sequence[str | int | os.PathLike[str]], error: type[RuntimeError]
     ) -> subprocess.CompletedProcess[str]:
         command = list(map(str, args))
         try:
@@ -841,10 +505,6 @@ class Backend:
         }
 
 
-def path_features(path):
-    return extract_ir_features(path.read_text())
-
-
 def choose_split(names):
     return sorted(set(names) - set(HOLDOUT)), sorted(set(names) & set(HOLDOUT))
 
@@ -876,14 +536,6 @@ def objective(metrics, baseline, settings):
             0.0, metrics["energy"] / baseline["energy"] - settings.energy_target
         )
     return value
-
-
-@dataclass
-class State:
-    ir: Path
-    binary: Path
-    metrics: dict
-    sequence: tuple[int, ...] = ()
 
 
 class RLMOEEnv(gym.Env):
@@ -1368,7 +1020,7 @@ def train(args=None):
         )
         padding = 0
         if args.prefill:
-            if workers == 1:
+            if isinstance(env, RLMOEEnv):
                 grid = env.first_action_grid(compile_jobs=compile_jobs)
             else:
                 shards = env.env_method("first_action_grid", compile_jobs=compile_jobs)
@@ -1635,6 +1287,31 @@ def tune(model, env, program, dataset, policy, args, rng):
     }
 
 
+class EvaluationCase(TypedDict):
+    program: str
+    dataset: str
+    samples: dict[str, list[dict[str, float]]]
+    correctness: Mapping[str, object]
+    tuning: Mapping[str, object] | None
+
+
+class ActiveEvaluationCase(EvaluationCase):
+    policy: list[int]
+    sequence: list[int]
+
+
+class CompletedEvaluationCase(EvaluationCase):
+    sequence: list[str]
+    policy_sequence: list[str]
+    sizes: dict[str, int]
+
+
+class EvaluationProgress(TypedDict):
+    signature: str
+    cases: list[CompletedEvaluationCase]
+    active: ActiveEvaluationCase | None
+
+
 def evaluate(args=None, datasets=("SMALL", "MEDIUM", "LARGE")):
     args = (
         args
@@ -1687,7 +1364,7 @@ def evaluate(args=None, datasets=("SMALL", "MEDIUM", "LARGE")):
                 ),
             )
         )
-        progress = (
+        progress: EvaluationProgress = (
             json.loads(partial.read_text())
             if partial.exists()
             else {
@@ -1709,7 +1386,7 @@ def evaluate(args=None, datasets=("SMALL", "MEDIUM", "LARGE")):
                     continue
                 case_seed = int(digest([args.seed, name, dataset])[:16], 16)
                 rng = random.Random(case_seed)
-                active = progress["active"]
+                active: ActiveEvaluationCase | None = progress["active"]
                 if active is None:
                     policy = policy_rollout(model, env, name, dataset)
                     sequence, tuning = (
@@ -1787,7 +1464,7 @@ def evaluate(args=None, datasets=("SMALL", "MEDIUM", "LARGE")):
                         )
                 finally:
                     json_dump(partial, progress)
-                row = {
+                row: CompletedEvaluationCase = {
                     "program": name,
                     "dataset": dataset,
                     "samples": active["samples"],

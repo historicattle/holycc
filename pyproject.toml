@@ -20,4 +20,4 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
-py-modules = ["rlmoe"]
+py-modules = ["rlmoe", "recipes", "states"]
