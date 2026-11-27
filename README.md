@@ -17,7 +17,13 @@ uv run holycc train
 uv run holycc eval
 ```
 
+Training uses MINI through LARGE. The learned policy can apply up to two LLVM
+recipes and may stop early. To evaluate the held-out kernels at EXTRALARGE,
+run `uv run holycc eval --dataset EXTRALARGE`.
+
 ## Benchmarks:
+
+These figures predate second-decision replay prefill.
 
 For the SMALL dataset: holycc is slower than O3 by 0.54%, and faster than O2, O1, O0 by 8.70%, 43.86%, 87.56%.
 
@@ -27,8 +33,7 @@ LARGE: holycc is faster than O3, O2, O1, O0 by 16.63%, 7.40%, 40.02%, 79.90%. :)
 
 ## Additional info:
 
-The EXTRALARGE dataset is excluded from the default runs because long training and
-inference runs with that dataset errored out on my laptop.
+EXTRALARGE is opt-in for evaluation because it takes substantially longer.
 
 For more project information, see [ARCHITECTURE.md](ARCHITECTURE.md).
 

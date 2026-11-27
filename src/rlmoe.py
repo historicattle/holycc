@@ -19,7 +19,7 @@ import tempfile
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import TypedDict
@@ -44,6 +44,7 @@ FLAGS = (
     "-fno-lto",
 )
 SEED, UPDATES = 7, 20_000
+ONLINE_TIMESTEPS = 432
 PROCESS_TIMEOUT = 3600
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 POLYBENCH_ROOT = PROJECT_ROOT / "test/medium/polybench/polybench-c-4.2.1-beta"
@@ -481,7 +482,7 @@ def choose_split(names):
 @dataclass(frozen=True)
 class Settings:
     datasets: tuple[str, ...] = ("MINI", "SMALL", "MEDIUM", "LARGE")
-    max_steps: int = 1
+    max_steps: int = 2
     runs: int = 5
     warmups: int = 1
     seed: int = SEED
@@ -653,7 +654,9 @@ class RLMOEEnv(gym.Env):
         )
 
     def first_action_grid(self, compile_jobs=1):
+        """Measure all actions at the start and after the two best first recipes."""
         results = []
+        actions = range(self.n_actions)
         shard = grid_shard(
             len(self.programs),
             len(self.settings.datasets),
@@ -671,9 +674,9 @@ class RLMOEEnv(gym.Env):
             obs, _ = self.reset(options={"case": (name, dataset)})
             root = self.baseline
 
-            def prepare(action):
+            def prepare(state, action):
                 try:
-                    ir = self.backend.transform(root.ir, RECIPES[action - 1])
+                    ir = self.backend.transform(state.ir, RECIPES[action - 1])
                     return action, (
                         ir,
                         self.backend.build(self.programs[name], dataset, ir=ir),
@@ -681,15 +684,43 @@ class RLMOEEnv(gym.Env):
                 except BuildError as error:
                     return action, error
 
-            with ThreadPoolExecutor(max_workers=compile_jobs) as pool:
-                prepared = dict(pool.map(prepare, range(1, self.n_actions)))
-            transitions = []
-            for action in range(self.n_actions):
-                self.state, self.steps, self._terminated = root, 0, False
-                nxt, reward, done, truncated, info = self.step(
-                    action, prepared=prepared.get(action)
+            def measure_actions(pool, state, observation, steps, actions):
+                prepared = dict(
+                    pool.map(partial(prepare, state), (a for a in actions if a))
                 )
-                transitions.append((obs, nxt, action, reward, done or truncated, info))
+                for action in actions:
+                    self.state, self.steps, self._terminated = state, steps, False
+                    nxt, reward, done, truncated, info = self.step(
+                        action, prepared=prepared.get(action)
+                    )
+                    yield (
+                        self.state,
+                        (observation, nxt, action, reward, done or truncated, info),
+                    )
+
+            transitions = []
+            prefixes = []
+            with ThreadPoolExecutor(max_workers=compile_jobs) as pool:
+                for state, transition in measure_actions(pool, root, obs, 0, actions):
+                    transitions.append(transition)
+                    if self.settings.max_steps == 2 and transition[-1].get("accepted"):
+                        score = objective(state.metrics, root.metrics, self.settings)
+                        prefixes.append((score, state, transition[1]))
+                for _, state, observation in sorted(prefixes, key=lambda row: row[0])[
+                    :2
+                ]:
+                    print(
+                        f"{prefix}: measuring second actions after "
+                        f"{RECIPES[state.sequence[0]].name}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    transitions.extend(
+                        transition
+                        for _, transition in measure_actions(
+                            pool, state, observation, 1, actions
+                        )
+                    )
             results.append((index, transitions))
             print(
                 f"{prefix}: complete ({number}/{len(shard)} on this core)",
@@ -836,17 +867,23 @@ def training_args(results=None, **changes):
     compile_cores = validate_cores(
         "compile_cores", changes.pop("compile_cores", compile_cores), allowed
     )
+    max_steps = changes.pop("max_steps", Settings.max_steps)
+    offline = (
+        changes.get("offline_one_step", True)
+        and max_steps == 1
+        and changes.get("prefill", True)
+    )
     values = {
         "out": Path(results) if results is not None else RESULTS_ROOT,
         "datasets": ["MINI", "SMALL", "MEDIUM", "LARGE"],
-        "max_steps": 1,
+        "max_steps": max_steps,
         "runs": 5,
         "warmups": 1,
         "seed": SEED,
         "size_weight": 0.0,
         "energy_weight": 0.0,
         "energy_target": 1.0,
-        "timesteps": UPDATES,
+        "timesteps": UPDATES if offline else ONLINE_TIMESTEPS,
         "prefill": True,
         "core": worker_cores[0],
         "timeout": PROCESS_TIMEOUT,
@@ -917,6 +954,15 @@ def train(args=None):
     )
     workers = len(args.worker_cores)
     compile_jobs = min(args.compile_jobs, max(1, len(args.compile_cores) // workers))
+    offline = args.offline_one_step and settings.max_steps == 1 and args.prefill
+    mode = "offline-contextual" if offline else "online-sequential"
+    print(
+        f"DQN: mode={mode}, max_steps={settings.max_steps}, budget={args.timesteps}, "
+        f"datasets={', '.join(settings.datasets)}, seed=O{settings.seed_level}, "
+        f"device={args.device}, benchmark cores={args.worker_cores}",
+        file=sys.stderr,
+        flush=True,
+    )
     with (
         tempfile.TemporaryDirectory(prefix="holycc-train-") as work,
         ExitStack() as stack,
@@ -988,6 +1034,7 @@ def train(args=None):
             verbose=0,
         )
         padding = 0
+        prefill_transitions = second_step_transitions = 0
         if args.prefill:
             if isinstance(env, RLMOEEnv):
                 grid = env.first_action_grid(compile_jobs=compile_jobs)
@@ -995,20 +1042,35 @@ def train(args=None):
                 shards = env.env_method("first_action_grid", compile_jobs=compile_jobs)
                 grid = [case for shard in shards for case in shard]
                 del shards
+            prefill_transitions = sum(len(rows) for _, rows in grid)
+            second_step_transitions = prefill_transitions - len(grid) * (
+                len(RECIPES) + 1
+            )
+            print(
+                f"DQN replay prefill: {prefill_transitions} transitions, "
+                f"{second_step_transitions} after the first recipe",
+                file=sys.stderr,
+                flush=True,
+            )
             padding = add_grid_replay(model.replay_buffer, grid, workers)
             del grid
-        offline = args.offline_one_step and settings.max_steps == 1 and args.prefill
-        mode = "offline-contextual" if offline else "online-sequential"
-        print(
-            f"DQN: mode={mode}, budget={args.timesteps}, seed=O{settings.seed_level}, "
-            f"device={args.device}, benchmark cores={args.worker_cores}",
-            file=sys.stderr,
-            flush=True,
-        )
         if offline:
             fit_replay(model, args.timesteps)
         else:
-            model.learn(total_timesteps=args.timesteps)
+            print("DQN: starting online training", file=sys.stderr, flush=True)
+            interval = max(workers, args.timesteps // 10)
+
+            def log_online_progress(_locals, _globals):
+                completed = model.num_timesteps
+                if completed % interval < workers or completed >= args.timesteps:
+                    print(
+                        f"DQN online transitions: {completed}/{args.timesteps}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                return True
+
+            model.learn(total_timesteps=args.timesteps, callback=log_online_progress)
         model.save(args.out / "model.zip")
         manifest = {
             "schema": SCHEMA,
@@ -1025,11 +1087,8 @@ def train(args=None):
             "budget_unit": "gradient_updates" if offline else "online_transitions",
             "training_mode": mode,
             "net_arch": [256, 256],
-            "prefill_transitions": len(programs)
-            * len(settings.datasets)
-            * (len(RECIPES) + 1)
-            if args.prefill
-            else 0,
+            "prefill_transitions": prefill_transitions,
+            "prefill_second_step_transitions": second_step_transitions,
             "replay_padding": padding,
             "training_cores": list(args.worker_cores),
             "compile_cores": list(args.compile_cores),
@@ -1346,7 +1405,10 @@ def evaluate(args=None, datasets=("SMALL", "MEDIUM", "LARGE")):
             raise ValueError(
                 "partial report incompatible with this exact evaluation request"
             )
-        env = RLMOEEnv(backend, {n: programs[n] for n in selected}, settings, mean, std)
+        eval_settings = replace(settings, datasets=tuple(args.datasets))
+        env = RLMOEEnv(
+            backend, {n: programs[n] for n in selected}, eval_settings, mean, std
+        )
         completed = {(c["program"], c["dataset"]) for c in progress["cases"]}
         for name in selected:
             program = programs[name]
@@ -1487,11 +1549,20 @@ def evaluate(args=None, datasets=("SMALL", "MEDIUM", "LARGE")):
 def parser():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("command", choices=("corpus", "actions", "train", "eval"))
+    cli.add_argument(
+        "--dataset",
+        action="append",
+        choices=(*Settings.datasets, "EXTRALARGE"),
+        help="evaluation dataset size (repeat to evaluate multiple sizes)",
+    )
     return cli
 
 
 def main(argv=None):
-    args = parser().parse_args(argv)
+    cli = parser()
+    args = cli.parse_args(argv)
+    if args.dataset and args.command != "eval":
+        cli.error("--dataset is only available with eval")
     try:
         if args.command == "corpus":
             print(POLYBENCH_ROOT)
@@ -1504,6 +1575,8 @@ def main(argv=None):
                 )
         elif args.command == "train":
             train()
+        elif args.dataset:
+            evaluate(datasets=tuple(args.dataset))
         else:
             evaluate()
     except (BuildError, MeasurementError, ValueError) as error:

@@ -13,8 +13,7 @@ At any point, the state describes the current IR, the transformations already ap
 The dataset is from PolyBench/C. Training defaults to MINI, SMALL, MEDIUM, and
 LARGE. Evaluation defaults to three held-out kernels, `gemm`, `3mm`, and
 `floyd-warshall`, at SMALL, MEDIUM, and LARGE, for nine cases total.
-EXTRALARGE is excluded from the default runs because long training and
-inference runs with that dataset errored out on my laptop.
+EXTRALARGE is available as an opt-in evaluation size and is excluded from training.
 
 For each case, evaluation runs two warmup rounds per participating core and
 records 15 timed rounds in total. Each round runs every variant once. The
@@ -29,7 +28,7 @@ The DQN can also choose STOP. This ends optimization and keeps the IR as it is. 
 
 ### Action Space
 
-The DQN has 23 choices/actions: 22 recipes and STOP. Each recipe is a fixed set of LLVM passes. In a run, the model chooses one recipe or stops (We can also configure the inference so that it applies more than 1 recipe, but this would be very compute intensive hence i choose the first option). The order matters because one transformation can change what a later transformation is able to do (They cannot be reordered simply)
+The DQN has 23 actions: 22 recipes and STOP. Each recipe is a fixed sequence of LLVM passes. Training and inference allow up to two actions. After the first recipe, the model observes the transformed IR and the measured performance before choosing the second action. STOP ends the sequence early.
 
 ### Recipes
 
@@ -63,15 +62,19 @@ We use Stable-Baselines3 (SB3) for DQN and connect it to our compiler environmen
 
 During training, we run each executable once as a warmup and then record five runs. We use the median runtime and CPU time to describe its performance. For binary size, we measure the complete linked executable, including the harness and executable format overhead(i only used EF and not PE since i only use a linux machine).
 
+For two-step training, replay prefill measures every first action on each training case. It then takes the two best measured first recipes and tries all 22 recipes plus STOP from each. The manifest records the number of these second-decision transitions.
+
 ## Limitations
 
-By default, we choose one recipe, so the model does not learn how several transformations work together. Longer sequences require more compilation and execution(My local machine took 9 hours and errors out when I included the extralarge dataset, so I decided to exclude this and also to choose one one recipe instead of a sequence of recipes). Its choices are also limited by the fixed recipes and compact IR representation.
+The policy evaluates up to two recipes in sequence. Each additional recipe requires compilation and execution. The policy's choices are limited by the fixed recipes and compact IR representation.
 
 Short runtimes are difficult to measure accurately. The CPU time does not measure energy directly (it uses the number of instructions as a sort of proxy to measure energy, I used this method since and not actually measuring the power it took was because I wasn't able to configure RAPL(Running Average Power Limit) to run properly on my machine). I test on only my machine, so the same choices may perform differently elsewhere.
 
 Also since this was supposed to be run only on my machine I made some assumptions like hardcoding some CPU specs to optimize it for my machine. This means that the results may differ if the same is ran on another PC, but it doesnt mean that my results were in any way altered or interfered with.
 
 ## Result (tested only locally):
+
+These figures predate second-decision replay prefill.
 
 ### SMALL
 
