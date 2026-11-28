@@ -5,30 +5,26 @@ We can divide the project into:
 (2) use a DQN to choose which transformation to apply.
 (3) check whether the resulting program produces the expected output and measure runtime
 
-Then compile a benchmark program (from polybench) into IR and extract features from it. These features describe the program to the DQN. During training, I compile and run the transformed programs so that the model can learn from their measured performance. After training, we use the model to select transformations for programs that were kept out of training, then check their outputs and measure their performance separately.
-At any point, the state describes the current IR, the transformations already applied, and the measurements taken so far. When the DQN chooses a recipe, the compiler applies it and the environment uses the new measurements to calculate a reward.
+Then compile a benchmark program (from polybench) into IR and extract features from it. These features describe the program to the DQN. During training, the transformed IRs are compiled and ran so that the model can learn from their measured performance. After training, for running evals, the model is used to select transformations for programs that were kept out of training, then check their outputs and measure their performance separately.
+The "state" is the current IR, the transformations (transformation passes) applied, and the structure measurements calculated. When the DQN chooses a recipe, the compiler applies it and the environment uses the new measurements to calculate a reward.
 
 ## Dataset
 
 The dataset is from PolyBench/C. Training defaults to MINI, SMALL, MEDIUM, and
 LARGE. Evaluation defaults to three held-out kernels, `gemm`, `3mm`, and
 `floyd-warshall`, at SMALL, MEDIUM, and LARGE, for nine cases total.
-EXTRALARGE is available as an opt-in evaluation size and is excluded from training.
+EXTRALARGE is also available in Polybench but it is an opt in right now (due to compute limitations i have locally :( ) and is excluded from training.
 
-For each case, evaluation runs two warmup rounds per participating core and
-records 15 timed rounds in total. Each round runs every variant once. The
-runtime reported for a case is the median of those 15 measurements. The
-table reports the geometric mean of those medians across the three kernels
-at each dataset size.
+For each case, evals runs two warmup/core and records 15 rounds in total. Each round runs every variant once. The runtime reported for a case is the median of those 15 measurements.
 
 ## IR Transformations
 
-We first use Clang to generate IR for the selected program and input size. After the DQN selects a recipe, LLVM applies its passes (using llvm’s pass manager) and verifies IR. We disable further middle end optimization during this step. For comparison, the ordinary O0, O1, O2, and O3 versions each use their corresponding middle end and backend levels.
-The DQN can also choose STOP. This ends optimization and keeps the IR as it is. If STOP is chosen immediately, the binary is built from the starting IR using O3 code generation. This may differ from compiling the source directly at the same starting level. Similarly, applying LLVM's O3 passes to existing IR can produce a different result from compiling the source directly at O3.
+We first use Clang to generate IR for the selected program and input size. After the DQN selects a recipe, LLVM applies its passes (using LLVM’s pass manager) and verifies IR. No more further middle end optimization are done during this step.
+If `STOP` is chosen, it ends optimization and keeps the IR as it is. If STOP is chosen immediately, the sequence will be empty and no transformations would be applied, it would be compiled as is.
 
 ### Action Space
 
-The DQN has 23 actions: 22 recipes and STOP. Each recipe is a fixed sequence of LLVM passes. Training and inference allow up to two actions. After the first recipe, the model observes the transformed IR and the measured performance before choosing the second action. STOP ends the sequence early.
+The DQN has 24 actions. It can choose one of 23 LLVM recipes or STOP (See recipes.py for the full list with the exact passes which each recipe applies). Training and inference allow up to two actions.
 
 ### Recipes
 
@@ -45,8 +41,8 @@ The DQN has 23 actions: 22 recipes and STOP. Each recipe is a fixed sequence of 
 11. Moves loop invariant calculations outside the loop (using memory SSA)
 12. the GVN pass.
 13. The NewGVN pass.
-14. Breaks suitable aggregates into scalars, propagates constants, combines instructions, and removes dead code.
-15. Applies more aggressive instruction combination and jump threading, which simplifies branches when their outcomes can be determined.
+14. SROA, instcombine, SCCP, ADCE, and simplifycfg
+15. Aggressive Instcombine, instcombine, jump threading and simplifycfg
 16. SSA memory cleanup
 17. SSA loop vectorization
 18. SSA loop interchange
@@ -54,68 +50,70 @@ The DQN has 23 actions: 22 recipes and STOP. Each recipe is a fixed sequence of 
 20. SSA loop canonicalization
 21. Loop then SLP vectorization
 22. Unroll and LICM cleanup
+23. `default<O3>`
 
 ## Program Representation
 
-The IR is made into a feature vector. It has 288 values: 64 opcode counts, 64 counts for vector ops, 32 structural measurements, and 128 neighboring opcode pairs(bigram).
-We use Stable-Baselines3 (SB3) for DQN and connect it to our compiler environment. Actions apply 1 of those 22 LLVM recipes, and rewards are runtime improvements of the binary.
+The IR is converted into a feature vector, by extracting "features". The vector has 288 values: 64 for opcode counts, 64 counts for vector ops, 32 structural measurements(like number of intrinsics, returns, calls, etc), and 128 neighboring opcode pairs(bigram). (See states.py for implementation/complete list)
+We use Stable-Baselines3 (SB3) for DQN . The reward is runtime improvement of the binary.
 
-During training, we run each executable once as a warmup and then record five runs. We use the median runtime and CPU time to describe its performance. For binary size, we measure the complete linked executable, including the harness and executable format overhead(i only used EF and not PE since i only use a linux machine).
-
-For two-step training, replay prefill measures every first action on each training case. It then takes the two best measured first recipes and tries all 22 recipes plus STOP from each. The manifest records the number of these second-decision transitions.
+During training, we run each executable once as a warmup and then get median of the next five runs. For binary size, we measure the complete linked executable, including the harness and executable format overhead(i only used ELF and not PE since i only use a linux machine).
 
 ## Limitations
 
-The policy evaluates up to two recipes in sequence. Each additional recipe requires compilation and execution. The policy's choices are limited by the fixed recipes and compact IR representation.
+`max_steps` is set to 2, so 2 recipes _can_ be applied. `max_steps` can be increased according to how much your compute allows.
 
-Short runtimes are difficult to measure accurately. The CPU time does not measure energy directly (it uses the number of instructions as a sort of proxy to measure energy, I used this method since and not actually measuring the power it took was because I wasn't able to configure RAPL(Running Average Power Limit) to run properly on my machine). I test on only my machine, so the same choices may perform differently elsewhere.
+Shorter runtimes (like for the `MINI`, `SMALL` datasets) are difficult to measure accurately since there might be some noise that cause misreadings. The CPU time does not measure energy directly (it uses the number of instructions as a sort of proxy to measure energy, I used this method since and not actually measuring the power it took was because I wasn't able to configure RAPL(Running Average Power Limit) to run properly on my machine). I test on only my machine, so the same choices may perform differently elsewhere.
 
 Also since this was supposed to be run only on my machine I made some assumptions like hardcoding some CPU specs to optimize it for my machine. This means that the results may differ if the same is ran on another PC, but it doesnt mean that my results were in any way altered or interfered with.
 
-## Result (tested only locally):
-
-These figures predate second-decision replay prefill.
+## Benchmark results
 
 ### SMALL
 
 |        | Runtime (s) | codeSize (bytes) |
 | ------ | ----------: | ---------------: |
-| O0     | 0.002627394 |          13984.0 |
-| O1     | 0.000582267 |          13909.3 |
-| O2     | 0.000358054 |          16522.0 |
-| O3     | 0.000325140 |          16522.0 |
-| holycc | 0.000326910 |          16597.7 |
+| O0     | 0.002556463 |          14216.0 |
+| O1     | 0.000641639 |          14138.7 |
+| O2     | 0.000343445 |          16752.5 |
+| O3     | 0.000325523 |          16752.5 |
+| HolyCC | 0.000344894 |          16774.5 |
 
 ### MEDIUM
 
 |        | Runtime (s) | codeSize (bytes) |
 | ------ | ----------: | ---------------: |
-| O0     | 0.066455921 |          13984.0 |
-| O1     | 0.016441954 |          13909.3 |
-| O2     | 0.009057989 |          16522.0 |
-| O3     | 0.009112904 |          16522.0 |
-| holycc | 0.006815910 |          16597.7 |
+| O0     | 0.079967578 |          14216.0 |
+| O1     | 0.020597290 |          14138.7 |
+| O2     | 0.010816118 |          16752.5 |
+| O3     | 0.010782753 |          16752.5 |
+| HolyCC | 0.009580729 |          16774.5 |
 
 ### LARGE
 
 |        |  Runtime (s) | codeSize (bytes) |
 | ------ | -----------: | ---------------: |
-| O0     | 10.851167371 |          13984.0 |
-| O1     |  3.636359298 |          13909.3 |
-| O2     |  2.355359673 |          15159.5 |
-| O3     |  2.616157423 |          15159.5 |
-| holycc |  2.181157880 |          16597.7 |
+| O0     | 12.347079556 |          14216.0 |
+| O1     |  4.042208913 |          14138.7 |
+| O2     |  2.658494559 |          16752.5 |
+| O3     |  3.018770203 |          16752.5 |
+| HolyCC |  2.838320412 |          16774.5 |
 
-Runtime _reduction_ is (higher is better :) :
+### EXTRALARGE
 
-| Dataset |  vs O3 |  vs O2 |  vs O1 |  vs O0 |
-| ------- | -----: | -----: | -----: | -----: |
-| SMALL   | -0.54% |  8.70% | 43.86% | 87.56% |
-| MEDIUM  | 25.21% | 24.75% | 58.55% | 89.74% |
-| LARGE   | 16.63% |  7.40% | 40.02% | 79.90% |
+|        |  Runtime (s) | codeSize (bytes) |
+| ------ | -----------: | ---------------: |
+| O0     | 87.443265941 |          14216.0 |
+| O1     | 40.883529152 |          14138.7 |
+| O2     | 38.088135710 |          16752.5 |
+| O3     | 35.276506116 |          16752.5 |
+| HolyCC | 37.624272716 |          16774.5 |
 
-For SMALL: Holycc is slower than O3 by 0.54%, and faster than O2, O1, O0 by 8.70%, 43.86%, 87.56%.
+Positive value is a runtime reduction.
 
-For MEDIUM: Holycc is faster than O3, O2, O1, O0 by 25.21%, 24.75%, 58.55%, 89.74%.
-
-For LARGE: Holycc is faster than O3, O2, O1, O0 by 16.63%, 7.40%, 40.02%, 79.90%.
+| Dataset    |  vs O3 |  vs O2 |  vs O1 |  vs O0 |
+| ---------- | -----: | -----: | -----: | -----: |
+| SMALL      | -5.95% | -0.42% | 46.25% | 86.51% |
+| MEDIUM     | 11.15% | 11.42% | 53.49% | 88.02% |
+| LARGE      |  5.98% | -6.76% | 29.78% | 77.01% |
+| EXTRALARGE | -6.66% |  1.22% |  7.97% | 56.97% |

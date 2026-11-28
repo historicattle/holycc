@@ -1,5 +1,8 @@
 # HolyCC
 
+> [!NOTE]
+> This is still a WIP
+
 Various transformations are applied to the IR used by a compiler, and the order and selection of these transformations, called transformation passes, are pre defined according to the optimization level selected (O1, O2, O3) in the compiler binary itself. But this ordering and selection is not ideal for “any” source program presented.
 
 holycc attempts to fix this. We use LLVM which provides us with a well established pipeline of a frontend, a pass manager, and a backend (which generates the asm which then gets fed to the assembler and linker and loader).
@@ -21,19 +24,22 @@ Training uses MINI through LARGE. The learned policy can apply up to two LLVM
 recipes and may stop early. To evaluate the held-out kernels at EXTRALARGE,
 run `uv run holycc eval --dataset EXTRALARGE`.
 
-## Benchmarks:
+## Benchmarks
 
-These figures predate second-decision replay prefill.
+Benchmarks are run on the excluded kernels from each dataset.
+See the [runtime and code size tables](ARCHITECTURE.md#benchmark-results).
 
-For the SMALL dataset: holycc is slower than O3 by 0.54%, and faster than O2, O1, O0 by 8.70%, 43.86%, 87.56%.
+For the **SMALL** dataset, holycc is slower than Clang `-O3` and `-O2` by 5.95% and 0.42%, respectively, and faster than `-O1` by 46.25%.
 
-MEDIUM: holycc is faster than O3, O2, O1, O0 by 25.21%, 24.75%, 58.55%, 89.74%.
+**MEDIUM**: faster than Clang `-O3`, `-O2`, and `-O1` by 11.15%, 11.42%, and 53.49%, respectively.
 
-LARGE: holycc is faster than O3, O2, O1, O0 by 16.63%, 7.40%, 40.02%, 79.90%. :))
+**LARGE**: faster than Clang `-O3` and `-O1` by 5.98% and 29.78%, respectively, and slower than `-O2` by 6.76%.
+
+**EXTRALARGE**: slower than Clang `-O3` by 6.66% and faster than `-O2` and `-O1` by 1.22% and 7.97%, respectively.
 
 ## Additional info:
 
-EXTRALARGE is opt-in for evaluation because it takes substantially longer.
+EXTRALARGE is opt in for evaluation because it takes substantially longer.
 
 For more project information, see [ARCHITECTURE.md](ARCHITECTURE.md).
 

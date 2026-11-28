@@ -119,4 +119,5 @@ RECIPES = (
         "loop-mssa(licm),early-cse,instcombine,simplifycfg)",
         ("-unroll-max-count=4", "-unroll-full-max-count=4", "-unroll-allow-partial"),
     ),
+    Recipe("llvm-o3", "default<O3>"),
 )
