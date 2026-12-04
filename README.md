@@ -1,11 +1,8 @@
 # HolyCC
 
-> [!NOTE]
-> This is still a WIP
-
 Various transformations are applied to the IR used by a compiler, and the order and selection of these transformations, called transformation passes, are pre defined according to the optimization level selected (O1, O2, O3) in the compiler binary itself. But this ordering and selection is not ideal for “any” source program presented.
 
-holycc attempts to fix this. We use LLVM which provides us with a well established pipeline of a frontend, a pass manager, and a backend (which generates the asm which then gets fed to the assembler and linker and loader).
+holycc attempts to fix this. LLVM gives a pipeline of a frontend, a pass manager, and a backend (which generates the asm which then gets fed to the assembler and linker and loader).
 We use a DQN (from sb3) to select a recipe (each recipe is a ordered set of some xyz passes) which transforms the input IR in _some_ useful way. The main objective is reduced runtime of the binary produced. Energy utilization is also a metric but it's optional at the moment.
 
 ## Building:

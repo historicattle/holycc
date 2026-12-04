@@ -3,6 +3,7 @@
 import re
 import zlib
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 
 import numpy as np
@@ -273,3 +274,7 @@ class State:
     binary: Path
     metrics: dict
     sequence: tuple[int, ...] = ()
+
+    @cached_property
+    def features(self) -> np.ndarray:
+        return path_features(self.ir)

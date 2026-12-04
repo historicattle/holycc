@@ -536,11 +536,11 @@ class RLMOEEnv(gym.Env):
             self.backend.measure(binary, self.settings.runs, self.settings.warmups),
         )
 
-    def _encode(self, ir, sequence, dataset, metadata):
+    def _encode(self, features, sequence, dataset, metadata):
         counts = np.bincount(sequence, minlength=len(RECIPES)) / self.settings.max_steps
         vector = np.concatenate(
             (
-                (path_features(ir) - self.mean) / self.std,
+                (features - self.mean) / self.std,
                 counts,
                 [float(dataset == d) for d in ("MINI", "SMALL", "MEDIUM", "LARGE")],
                 metadata,
@@ -549,8 +549,9 @@ class RLMOEEnv(gym.Env):
         return np.clip(vector, -8, 8).astype(np.float32)
 
     def initial_observation(self, ir, dataset):
+        features = path_features(ir)
         return self._encode(
-            ir,
+            features,
             (),
             dataset,
             [
@@ -561,14 +562,14 @@ class RLMOEEnv(gym.Env):
                 self.settings.size_weight,
                 self.settings.energy_weight,
                 self.settings.energy_target,
-                float(path_features(ir)[2 * len(OPCODES)]),
+                float(features[2 * len(OPCODES)]),
             ],
         )
 
     def observation(self, state, baseline, dataset):
         s, b = state.metrics, baseline.metrics
         return self._encode(
-            state.ir,
+            state.features,
             state.sequence,
             dataset,
             [
@@ -579,7 +580,7 @@ class RLMOEEnv(gym.Env):
                 self.settings.size_weight,
                 self.settings.energy_weight,
                 self.settings.energy_target,
-                float(path_features(baseline.ir)[2 * len(OPCODES)]),
+                float(baseline.features[2 * len(OPCODES)]),
             ],
         )
 
@@ -1544,6 +1545,8 @@ def evaluate(args=None, datasets=("SMALL", "MEDIUM", "LARGE")):
                 ),
                 end="\n\n",
             )
+        json_dump(partial, progress)
+        partial.replace(args.out)
 
 
 def parser():
